@@ -48,6 +48,14 @@ async def download(request: Request):
     return FileResponse(p, filename=p.name.split("__", 1)[1])
 
 
+async def _json(send, status: int, data: dict, extra: list | None = None):
+    body = json.dumps(data, ensure_ascii=False).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode())] + (extra or [])})
+    await send({"type": "http.response.body", "body": body})
+
+
 class AuthMiddleware:
     """Принимает токен из Authorization: Bearer, X-API-Key или ?key= / ?token= в URL."""
 
@@ -76,6 +84,16 @@ class AuthMiddleware:
         if scope["type"] != "http" or not self.tokens:
             return await self.app(scope, receive, send)
         path = scope.get("path", "")
+        method = scope.get("method", "")
+        if path.startswith("/.well-known/"):
+            # OAuth не используется. Явный 404 (без 401 и WWW-Authenticate) — иначе MCP-клиенты
+            # (Context Forge / GigaCowork) запускают поиск OAuth и «ротацию токена» и считают сервер нестабильным.
+            return await _json(send, 404, {"error": "not_found", "message": "OAuth не используется: авторизация по ключу"})
+        if path.rstrip("/") == "/mcp" and method == "GET":
+            # Stateless-режим не отправляет серверных уведомлений: держать пустой SSE-поток незачем —
+            # прокси рвёт его по таймауту, а клиент пишет об обрывах. 405 разрешён спецификацией MCP.
+            return await _json(send, 405, {"jsonrpc": "2.0", "id": None, "error": {
+                "code": -32000, "message": "GET-поток не используется: отправляйте запросы методом POST"}}, [(b"allow", b"POST, OPTIONS")])
         if path in OPEN_PATHS or path.startswith("/files/") or scope.get("method") == "OPTIONS" or self._ok(scope):
             return await self.app(scope, receive, send)
         hdrs = {k.decode().lower(): v.decode(errors="replace") for k, v in scope.get("headers") or []}
@@ -83,11 +101,10 @@ class AuthMiddleware:
         qs_keys = sorted(parse_qs((scope.get("query_string") or b"").decode()).keys())
         log.warning("401 %s %s | auth=%s | query=%s | headers=%s | ua=%s", scope.get("method"), path, scheme,
                     qs_keys, sorted(k for k in hdrs if k not in ("cookie",)), hdrs.get("user-agent", "")[:80])
-        body = json.dumps({"error": "unauthorized", "message": "Нужен токен MCP: Authorization: Bearer <токен> или Basic (пароль = токен)"}).encode()
-        await send({"type": "http.response.start", "status": 401,
-                    "headers": [(b"content-type", b"application/json"),
-                                (b"www-authenticate", b'Bearer, Basic realm="amocrm-mcp"')]})
-        await send({"type": "http.response.body", "body": body})
+        # Только Basic: вызов «Bearer» заставляет MCP-клиенты искать OAuth и обновлять токен.
+        await _json(send, 401, {"error": "unauthorized",
+                                "message": "Нужен ключ MCP: логин/пароль (пароль = ключ), Authorization: Bearer <ключ> или ?token=<ключ>"},
+                    [(b"www-authenticate", b'Basic realm="amocrm-mcp", charset="UTF-8"')])
 
 
 def build_app(with_sse: bool = True):

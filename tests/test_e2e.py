@@ -424,3 +424,17 @@ async def test_read_only_tools_unaffected_by_safety():
     assert d["count"] == 5
     d = await ok("leads_report", {"group_by": ["status"]})
     assert d["totals"]["count"] > 0
+
+
+def test_platform_probes_do_not_trigger_oauth():
+    # OAuth-обнаружение: 404 без вызова авторизации, чтобы клиент не пытался «обновлять токен»
+    for p in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+              "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"]:
+        r = httpx.get(URL + p)
+        assert r.status_code == 404 and "www-authenticate" not in r.headers, p
+    # 401 без ключа: только Basic, без Bearer
+    r = httpx.post(URL + "/mcp", json={})
+    assert r.status_code == 401 and "bearer" not in r.headers["www-authenticate"].lower()
+    # GET-поток в stateless-режиме не держится открытым
+    r = httpx.get(URL + "/mcp", headers={"Authorization": "Bearer secret-mcp", "Accept": "text/event-stream"}, timeout=5)
+    assert r.status_code == 405 and "POST" in r.headers["allow"]
