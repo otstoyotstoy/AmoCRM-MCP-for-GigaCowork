@@ -48,11 +48,31 @@ async def download(request: Request):
     return FileResponse(p, filename=p.name.split("__", 1)[1])
 
 
-async def _json(send, status: int, data: dict, extra: list | None = None):
+_SEEN_VERSIONS: set[str] = set()
+
+
+def _fix_protocol_version(scope):
+    """Незнакомую версию протокола в заголовке MCP-Protocol-Version не отклоняем (400), а убираем заголовок:
+    сервер работает по версии по умолчанию. Некоторые платформы (GigaCowork / Context Forge) присылают
+    версию, которой нет в SDK, получают 400 и считают сервер нестабильным."""
+    from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
+    headers = scope.get("headers") or []
+    bad = [v for k, v in headers if k.lower() == b"mcp-protocol-version"
+           and v.decode(errors="replace").strip() not in SUPPORTED_PROTOCOL_VERSIONS]
+    if not bad:
+        return scope
+    ver = bad[0].decode(errors="replace")[:40]
+    if ver not in _SEEN_VERSIONS:
+        _SEEN_VERSIONS.add(ver)
+        log.warning("Клиент прислал неподдерживаемую версию протокола MCP %r — работаю по версии по умолчанию", ver)
+    return {**scope, "headers": [(k, v) for k, v in headers if k.lower() != b"mcp-protocol-version"]}
+
+
+async def _json(send, status: int, data: dict, more_headers: list | None = None):
     body = json.dumps(data, ensure_ascii=False).encode()
     await send({"type": "http.response.start", "status": status,
                 "headers": [(b"content-type", b"application/json; charset=utf-8"),
-                            (b"content-length", str(len(body)).encode())] + (extra or [])})
+                            (b"content-length", str(len(body)).encode())] + (more_headers or [])})
     await send({"type": "http.response.body", "body": body})
 
 
@@ -94,6 +114,8 @@ class AuthMiddleware:
             # прокси рвёт его по таймауту, а клиент пишет об обрывах. 405 разрешён спецификацией MCP.
             return await _json(send, 405, {"jsonrpc": "2.0", "id": None, "error": {
                 "code": -32000, "message": "GET-поток не используется: отправляйте запросы методом POST"}}, [(b"allow", b"POST, OPTIONS")])
+        if path.rstrip("/") == "/mcp":
+            scope = _fix_protocol_version(scope)
         if path in OPEN_PATHS or path.startswith("/files/") or scope.get("method") == "OPTIONS" or self._ok(scope):
             return await self.app(scope, receive, send)
         hdrs = {k.decode().lower(): v.decode(errors="replace") for k, v in scope.get("headers") or []}

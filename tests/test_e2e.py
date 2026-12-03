@@ -438,3 +438,15 @@ def test_platform_probes_do_not_trigger_oauth():
     # GET-поток в stateless-режиме не держится открытым
     r = httpx.get(URL + "/mcp", headers={"Authorization": "Bearer secret-mcp", "Accept": "text/event-stream"}, timeout=5)
     assert r.status_code == 405 and "POST" in r.headers["allow"]
+
+
+def test_unknown_protocol_version_tolerated():
+    h = {"Authorization": "Bearer secret-mcp", "Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream"}
+    for ver in ["2099-01-01", "2026-06-01", "garbage"]:
+        r = httpx.post(URL + "/mcp", headers={**h, "mcp-protocol-version": ver},
+                       json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert r.status_code == 200 and '"tools"' in r.text, (ver, r.status_code, r.text[:200])
+    r = httpx.post(URL + "/mcp", headers={**h, "mcp-protocol-version": "2025-06-18"},
+                   json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert r.status_code == 200
