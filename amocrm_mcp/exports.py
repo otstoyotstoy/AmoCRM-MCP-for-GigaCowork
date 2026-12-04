@@ -14,18 +14,31 @@ from .config import cfg
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
+_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _cell(v: Any) -> Any:
+    """Значение, которое гарантированно запишется в CSV/XLSX."""
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, dict):
+        v = "; ".join(f"{a}={_cell(b)}" for a, b in v.items())
+    elif isinstance(v, (list, tuple, set)):
+        v = "; ".join(str(_cell(x)) for x in v)
+    s = _ILLEGAL.sub(" ", str(v))
+    if s[:1] in ("=", "+", "@") or s[:1] == "-" and not s[1:2].isdigit():
+        s = "'" + s  # не даём Excel выполнить значение как формулу
+    return s[:32000]
+
+
 def _flatten(row: dict) -> dict:
     out: dict[str, Any] = {}
     for k, v in row.items():
         if k == "custom_fields" and isinstance(v, dict):
             for ck, cv in v.items():
-                out[ck] = "; ".join(map(str, cv)) if isinstance(cv, list) else cv
-        elif isinstance(v, list):
-            out[k] = "; ".join(map(str, v))
-        elif isinstance(v, dict):
-            out[k] = "; ".join(f"{a}={b}" for a, b in v.items())
+                out[str(ck)] = _cell(cv)
         else:
-            out[k] = v
+            out[k] = _cell(v)
     return out
 
 

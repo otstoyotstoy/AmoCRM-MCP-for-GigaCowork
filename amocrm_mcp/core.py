@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -10,6 +11,8 @@ from mcp.types import ToolAnnotations
 
 from .client import AmoError
 from .config import cfg
+
+log = logging.getLogger("amocrm_mcp")
 
 INSTRUCTIONS = """Сервер полного доступа к amoCRM (API v4) с защитой данных.
 
@@ -58,6 +61,17 @@ def tool(group: str, *, write: bool = False, destructive: bool = False, title: s
                 return await fn(*args, **kwargs)
             except AmoError as e:
                 raise ValueError(str(e)) from None
+            except (ValueError, TypeError) as e:
+                if isinstance(e, ValueError) and type(e) is ValueError:
+                    log.warning("%s: %s", fn.__name__, e)
+                    raise
+                log.exception("Ошибка в инструменте %s", fn.__name__)
+                raise ValueError(f"Внутренняя ошибка коннектора в {fn.__name__}: {type(e).__name__}: {e}. "
+                                 "Подробности — в журнале сервера.") from None
+            except Exception as e:  # noqa: BLE001
+                log.exception("Ошибка в инструменте %s", fn.__name__)
+                raise ValueError(f"Внутренняя ошибка коннектора в {fn.__name__}: {type(e).__name__}: {e}. "
+                                 "Подробности — в журнале сервера.") from None
 
         mcp.tool(annotations=ToolAnnotations(
             title=title, readOnlyHint=not write, destructiveHint=destructive,

@@ -36,7 +36,10 @@ class Config:
     amo_token: str = field(default_factory=lambda: os.environ.get("AMOCRM_TOKEN", "").strip())
     timezone: str = field(default_factory=lambda: os.environ.get("AMOCRM_TIMEZONE", "Europe/Moscow"))
     rps: int = field(default_factory=lambda: _int("AMOCRM_RPS", 6))
-    timeout: int = field(default_factory=lambda: _int("AMOCRM_TIMEOUT", 30))
+    timeout: int = field(default_factory=lambda: _int("AMOCRM_TIMEOUT", 20))
+    # Сколько секунд можно тратить на сбор списка в одном вызове (платформы обрывают вызовы ~через 60 с)
+    call_budget: int = field(default_factory=lambda: _int("MCP_CALL_BUDGET", 40))
+    export_budget: int = field(default_factory=lambda: _int("MCP_EXPORT_BUDGET", 50))
 
     # поведение
     read_only: bool = field(default_factory=lambda: _bool("MCP_READ_ONLY"))

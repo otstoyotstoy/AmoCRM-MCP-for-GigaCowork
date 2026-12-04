@@ -450,3 +450,100 @@ def test_unknown_protocol_version_tolerated():
     r = httpx.post(URL + "/mcp", headers={**h, "mcp-protocol-version": "2025-06-18"},
                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert r.status_code == 200
+
+
+# ============================================================ «грязные» данные реальной CRM
+
+@pytest.mark.asyncio
+async def test_bad_field_values_do_not_break_listing():
+    lid = next(i for i, l in MOCK.leads.items() if l["pipeline_id"] == 20)
+    saved = MOCK.leads[lid].get("custom_fields_values")
+    MOCK.leads[lid]["custom_fields_values"] = [
+        {"field_id": 901, "field_name": "Дата рождения", "field_type": "birthday", "values": [{"value": 253402300800}]},
+        {"field_id": 902, "field_name": "Дата приёма", "field_type": "date", "values": [{"value": 1700000000000}]},
+        {"field_id": 903, "field_name": "Договор", "field_type": "file", "values": [{"value": {"file_uuid": "x", "file_name": "a.pdf"}}]},
+        {"field_id": 904, "field_name": "Юрлицо", "field_type": "legal_entity", "values": [{"value": {"name": "ООО", "inn": "1"}}]},
+        {"field_id": 905, "field_name": "Комментарий", "field_type": "text", "values": [{"value": "строка\x0bс\x01мусором"}]},
+        {"field_id": 906, "field_name": "Формула", "field_type": "text", "values": [{"value": "=HYPERLINK(\"x\")"}]},
+        {"field_id": 907, "field_name": "Пусто", "field_type": "text", "values": None},
+    ]
+    try:
+        d = await ok("search_leads", {"pipeline": ["Партнёры"], "limit": 250})
+        assert d["count"] > 0
+        it = next(x for x in d["items"] if x["id"] == lid)
+        cf = it["custom_fields"]
+        assert cf["Дата рождения"] == "253402300800"         # невозможная дата — как есть, без падения
+        assert cf["Дата приёма"].startswith("2023-11-1")     # миллисекунды распознаны
+        assert cf["Договор"]["file_name"] == "a.pdf"
+        for fmt in ("xlsx", "csv"):
+            e = await ok("search_leads", {"pipeline": ["Партнёры"], "export_format": fmt})
+            assert e.get("url") or e.get("file") or e.get("rows"), e
+    finally:
+        MOCK.leads[lid]["custom_fields_values"] = saved
+
+
+def test_formatter_isolates_broken_record():
+    from amocrm_mcp.tools.common import safe_formatter
+
+    def boom(x):
+        if x["id"] == 2:
+            raise KeyError("oops")
+        return {"id": x["id"]}
+    f = safe_formatter(boom)
+    res = [f({"id": 1}), f({"id": 2, "name": "Сделка"}), f({"id": 3})]
+    assert res[0] == {"id": 1} and res[2] == {"id": 3}
+    assert res[1]["id"] == 2 and res[1]["name"] == "Сделка" and "format_warning" in res[1]
+
+
+def test_dates_never_raise():
+    from amocrm_mcp.timeutil import fmt, fmt_date
+    for v in [253402300800, -62135596800, 1700000000000, "abc", 1.5e18, -1, "1700000000"]:
+        fmt(v), fmt_date(v)
+    assert fmt_date(1700000000000) == fmt_date(1700000000)
+
+
+def test_export_cells_safe(tmp_path):
+    from amocrm_mcp import exports
+    from amocrm_mcp.config import cfg
+    old = cfg.export_dir
+    cfg.export_dir = str(tmp_path)
+    try:
+        rows = [{"id": 1, "name": "a\x0bb", "custom_fields": {"x": {"a": 1}, "y": [1, {"b": 2}], "z": "=1+1", "n": "-5"}}]
+        for fmt in ("xlsx", "csv"):
+            exports.save(rows, fmt, "t")
+        c = exports._flatten(rows[0])
+        assert c["name"] == "a b" and c["z"] == "'=1+1" and c["n"] == "-5"
+    finally:
+        cfg.export_dir = old
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_by_time_budget():
+    from amocrm_mcp.client import amo as client
+    import time as _t
+    orig = client.list_page
+    calls = {"n": 0}
+
+    async def slow(*a, **k):
+        calls["n"] += 1
+        items, _ = await orig(*a, **k)
+        _t.sleep(0.3)
+        return items, True  # «бесконечный» список
+    client.list_page = slow
+    try:
+        t0 = _t.monotonic()
+        items, truncated = await client.list_all("/leads", "leads", {}, max_items=10**6, limit=5, budget=1)
+        assert truncated and _t.monotonic() - t0 < 3 and calls["n"] >= 2
+    finally:
+        client.list_page = orig
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_is_readable(monkeypatch):
+    from amocrm_mcp import refs
+
+    async def broken(*a, **k):
+        raise KeyError("pipelines")
+    monkeypatch.setattr(refs, "pipeline_id", broken)
+    err, txt = await call("search_leads", {"pipeline": ["Продажи"]})
+    assert err and "Внутренняя ошибка коннектора в search_leads" in txt and "KeyError" in txt

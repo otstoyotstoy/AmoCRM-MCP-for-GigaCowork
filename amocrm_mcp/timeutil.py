@@ -9,8 +9,19 @@ from .config import cfg
 _FORMATS = ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y", "%Y-%m-%d %H:%M", "%Y-%m-%d")
 
 
-def tz() -> ZoneInfo:
-    return ZoneInfo(cfg.timezone)
+_TZ = None
+
+
+def tz():
+    """Часовой пояс аккаунта. Неверное имя или отсутствие базы поясов не ломает работу — берём UTC+3."""
+    global _TZ
+    if _TZ is None:
+        try:
+            _TZ = ZoneInfo(cfg.timezone)
+        except Exception:
+            from datetime import timezone
+            _TZ = timezone(timedelta(hours=3), "MSK")
+    return _TZ
 
 
 def now() -> datetime:
@@ -61,16 +72,29 @@ def to_ts(value, end_of_day: bool = False) -> int | None:
     return int(dt.timestamp())
 
 
+def _from_ts(ts) -> datetime | None:
+    """unix-время → дата. Значения в миллисекундах понимаются; невозможные даты (год 0 или >9999) → None."""
+    try:
+        v = int(float(ts))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if abs(v) >= 1_000_000_000_000:  # миллисекунды (в секундах это был бы год > 33000)
+        v //= 1000
+    try:
+        return datetime.fromtimestamp(v, tz())
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def fmt(ts) -> str | None:
     if ts in (None, 0, ""):
         return None
-    try:
-        return datetime.fromtimestamp(int(ts), tz()).strftime("%Y-%m-%d %H:%M")
-    except (ValueError, OSError, TypeError):
-        return str(ts)
+    d = _from_ts(ts)
+    return d.strftime("%Y-%m-%d %H:%M") if d else str(ts)
 
 
 def fmt_date(ts) -> str | None:
     if ts in (None, 0, ""):
         return None
-    return datetime.fromtimestamp(int(ts), tz()).strftime("%Y-%m-%d")
+    d = _from_ts(ts)
+    return d.strftime("%Y-%m-%d") if d else str(ts)

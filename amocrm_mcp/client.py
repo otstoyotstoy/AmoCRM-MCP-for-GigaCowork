@@ -105,7 +105,7 @@ class AmoClient:
                     continue
                 raise AmoError(0, f"Не удалось соединиться с amoCRM ({method} {path}): {e}. Изменения не выполнены.")
             except httpx.TimeoutException:
-                if safe_retry and attempt < retries:
+                if safe_retry and attempt < 1:
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
                 hint = (" Запрос мог быть выполнен — проверьте результат поиском, прежде чем повторять."
@@ -122,7 +122,7 @@ class AmoClient:
                 ra = resp.headers.get("Retry-After")
                 delay = float(ra) if ra and ra.replace(".", "").isdigit() else 1.0 * (2 ** attempt)
                 log.warning("amoCRM %s, повтор через %.1f с", resp.status_code, delay)
-                await asyncio.sleep(min(delay, 20))
+                await asyncio.sleep(min(delay, 8))
                 continue
             if resp.status_code == 204:
                 return None
@@ -163,12 +163,19 @@ class AmoClient:
 
     async def list_all(self, path: str, key: str, params: dict | None = None,
                        max_items: int | None = None, limit: int = MAX_PAGE,
-                       predicate: Callable[[dict], bool] | None = None) -> tuple[list[dict], bool]:
-        """Все страницы списка (до max_items). Возвращает (элементы, обрезано_ли)."""
+                       predicate: Callable[[dict], bool] | None = None,
+                       budget: float | None = None) -> tuple[list[dict], bool]:
+        """Все страницы списка (до max_items). Возвращает (элементы, обрезано_ли).
+        budget — сколько секунд можно потратить: ИИ-платформы обрывают долгие вызовы по таймауту,
+        поэтому лучше вернуть часть с пометкой, чем не вернуть ничего."""
         cap = max_items or cfg.max_fetch_items
         out: list[dict] = []
         page = 1
+        t0 = time.monotonic()
         while True:
+            if budget and page > 1 and time.monotonic() - t0 > budget:
+                log.warning("%s: остановлено по времени (%.0f с) на странице %d, получено %d", path, budget, page, len(out))
+                return out, True
             items, has_next = await self.list_page(path, key, params, page=page, limit=limit)
             for it in items:
                 if predicate is None or predicate(it):

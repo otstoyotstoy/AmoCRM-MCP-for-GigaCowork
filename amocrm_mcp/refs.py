@@ -254,14 +254,16 @@ def _cf_value(f: dict, val: Any) -> dict:
 
 def cf_from_api(cfv: list[dict] | None, skip_codes: tuple[str, ...] = ()) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for f in cfv or []:
-        if f.get("field_code") in skip_codes:
+    for f in cfv if isinstance(cfv, list) else []:
+        if not isinstance(f, dict) or f.get("field_code") in skip_codes:
             continue
         t = f.get("field_type")
         vals = []
         for v in f.get("values") or []:
-            x = v.get("value")
-            if t in _DATE_TYPES and isinstance(x, (int, float)):
+            x = v.get("value") if isinstance(v, dict) else v
+            if x is None and isinstance(v, dict) and len(v) > 0:
+                x = {k: y for k, y in v.items() if k not in ("enum_id", "enum_code")} or None
+            if t in _DATE_TYPES and isinstance(x, (int, float, str)) and str(x).lstrip("-").isdigit():
                 x = fmt_date(x) if t != "date_time" else fmt(x)
             vals.append(x)
         out[f.get("field_name") or str(f.get("field_id"))] = vals[0] if len(vals) == 1 else vals
@@ -271,7 +273,7 @@ def cf_from_api(cfv: list[dict] | None, skip_codes: tuple[str, ...] = ()) -> dic
 def cf_by_code(cfv: list[dict] | None, code: str) -> list[str]:
     for f in cfv or []:
         if f.get("field_code") == code:
-            return [str(v.get("value")) for v in f.get("values") or []]
+            return [str(v.get("value") if isinstance(v, dict) else v) for v in f.get("values") or []]
     return []
 
 

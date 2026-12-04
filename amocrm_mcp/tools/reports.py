@@ -11,7 +11,7 @@ from ..client import AmoError, amo
 from ..config import cfg
 from .. import safety
 from ..core import out, tool
-from ..timeutil import tz
+from ..timeutil import _from_ts, tz
 from .leads import LeadFilter, lead_params
 
 GroupKey = Literal["pipeline", "status", "responsible", "month", "week", "day", "tag", "loss_reason"]
@@ -27,7 +27,7 @@ async def leads_report(filter: Optional[LeadFilter] = None,
     плюс общие итоги и конверсия (успешные / закрытые). Считает по ВСЕМ сделкам, без выгрузки в ответ."""
     f = filter or LeadFilter()
     p, pred = await lead_params(f)
-    items, truncated = await amo.list_all("/leads", "leads", p, max_items=min(max_items, cfg.max_fetch_items), predicate=pred)
+    items, truncated = await amo.list_all("/leads", "leads", p, max_items=min(max_items, cfg.max_fetch_items), predicate=pred, budget=cfg.export_budget)
     c = await refs.ctx(need_leads=True)
 
     def keys(e) -> list[tuple]:
@@ -44,7 +44,10 @@ async def leads_report(filter: Optional[LeadFilter] = None,
                 if not ts:
                     parts.append(["—"])
                     continue
-                d = datetime.fromtimestamp(ts, tz())
+                d = _from_ts(ts)
+                if d is None:
+                    parts.append(["—"])
+                    continue
                 parts.append([d.strftime("%Y-%m") if g == "month" else
                               f"{d.isocalendar().year}-W{d.isocalendar().week:02d}" if g == "week" else d.strftime("%Y-%m-%d")])
             elif g == "tag":
@@ -100,7 +103,7 @@ async def tasks_report(responsible: Optional[list[Union[int, str]]] = None,
     p: dict[str, Any] = {"filter[is_completed]": 0}
     if responsible:
         p["filter[responsible_user_id][]"] = [await refs.user_id(x) for x in responsible]
-    open_tasks, tr1 = await amo.list_all("/tasks", "tasks", p)
+    open_tasks, tr1 = await amo.list_all("/tasks", "tasks", p, budget=cfg.call_budget)
     c = await refs.ctx()
     now = time.time()
     end_today = T("today", end_of_day=True)
@@ -121,7 +124,7 @@ async def tasks_report(responsible: Optional[list[Union[int, str]]] = None,
             p2["filter[updated_at][from]"] = a
         if b:
             p2["filter[updated_at][to]"] = b
-        done, _ = await amo.list_all("/tasks", "tasks", p2)
+        done, _ = await amo.list_all("/tasks", "tasks", p2, budget=cfg.call_budget)
         for t in done:
             rows[c.user(t.get("responsible_user_id"))]["completed"] += 1
     items = [{"responsible": k, **v} for k, v in sorted(rows.items(), key=lambda kv: -kv[1]["overdue"])]
