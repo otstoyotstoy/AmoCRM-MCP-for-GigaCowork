@@ -12,7 +12,7 @@ from starlette.responses import FileResponse, JSONResponse
 from . import exports
 from .config import cfg
 from .core import REGISTERED, compact_schemas, mcp
-from .tools import activity, contacts, extra, journal, leads, reference, reports, tasks  # noqa: F401  (регистрация)
+from .tools import activity, birthdays, contacts, extra, journal, leads, reference, reports, tasks  # noqa: F401  (регистрация)
 
 compact_schemas()
 

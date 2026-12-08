@@ -17,6 +17,8 @@ log = logging.getLogger("amocrm_mcp")
 INSTRUCTIONS = """Сервер полного доступа к amoCRM (API v4) с защитой данных.
 
 Как работать:
+• Дни рождения (кто празднует в ближайшие N дней, кого поздравить/о ком напомнить через N дней) — ОДИН вызов upcoming_birthdays(pipeline, status, days | exactly_in_days). Не собирайте это вручную из search_leads и search_contacts.
+• Сотни карточек целиком — export_format="xlsx" в search_*, а не десятки вызовов маленькими пачками.
 • Воронки, этапы, пользователей, поля, теги, причины отказа и типы задач можно указывать НАЗВАНИЯМИ — сервер сам найдёт ID. Если название неоднозначно, придёт ошибка со списком вариантов. Справочники: list_pipelines, list_users, list_custom_fields, list_loss_reasons, list_tags, get_account_info.
 • Пользовательские поля передаются словарём {"Название или ID поля": значение}. Для списков — текст варианта, для дат — 'YYYY-MM-DD', для мультисписков — массив. null очищает поле.
 • Даты: 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM', 'DD.MM.YYYY', unix timestamp, 'today', 'tomorrow', 'yesterday', '+3d', '-2h'. Часовой пояс аккаунта.

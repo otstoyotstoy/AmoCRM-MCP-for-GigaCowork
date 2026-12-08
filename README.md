@@ -26,7 +26,7 @@ docker compose --profile https up -d --build
 docker compose up -d --build     # пример конфига nginx: deploy/nginx.conf
 ```
 
-Проверка: `curl https://mcp.example.ru/health` → `{"ok":true,"tools":50,...}`.
+Проверка: `curl https://mcp.example.ru/health` → `{"ok":true,"tools":51,...}`.
 
 ### Виртуальный хостинг (быстрый тест)
 
@@ -94,7 +94,7 @@ amoCRM → Настройки → Интеграции → «Создать ин
 | `AMOCRM_RPS` | Запросов в секунду к amoCRM (по умолчанию 6) |
 | `MCP_MAX_FETCH_ITEMS` | Максимум записей в выгрузке/отчёте (по умолчанию 50 000) |
 
-## Инструменты (50)
+## Инструменты (51)
 
 **Справочники:** `get_account_info`, `list_users`, `list_pipelines`, `list_custom_fields`, `list_loss_reasons`, `list_tags`
 
@@ -115,6 +115,8 @@ amoCRM → Настройки → Интеграции → «Создать ин
 **Отчёты:** `leads_report` (количество, суммы, конверсия по этапам / менеджерам / месяцам / тегам / причинам отказа), `tasks_report` (просрочки по менеджерам)
 
 **Настройка CRM:** `manage_pipeline`, `manage_status`, `manage_custom_field`, `create_tags`
+
+**Дни рождения:** `upcoming_birthdays` — кто в воронке/на этапе празднует в ближайшие N дней (или ровно через N дней): сделки → контакты → дата рождения → таблица с днями до ДР, возрастом и полями сделки (например «РОП»)
 
 **Журнал и откат:** `get_change_log` (кто, что и когда менял через ИИ), `undo_change` (вернуть прежние значения по op_id)
 

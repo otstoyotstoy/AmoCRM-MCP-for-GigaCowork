@@ -547,3 +547,68 @@ async def test_unexpected_error_is_readable(monkeypatch):
     monkeypatch.setattr(refs, "pipeline_id", broken)
     err, txt = await call("search_leads", {"pipeline": ["Продажи"]})
     assert err and "Внутренняя ошибка коннектора в search_leads" in txt and "KeyError" in txt
+
+
+# ============================================================ дни рождения / поиск только по воронке
+
+@pytest.mark.asyncio
+async def test_pipeline_only_uses_status_filter():
+    n0 = len(MOCK.calls)
+    d = await ok("search_leads", {"pipeline": ["Партнёры"], "limit": 5})
+    assert d["count"] == 5 and all(x["pipeline_id"] == 20 for x in d["items"])
+    qs = [c[2] for c in MOCK.calls[n0:] if c[0] == "GET" and str(c[1]).endswith("/leads")]
+    assert qs and not any(any(k.startswith("filter[pipeline_id]") for k in q) for q in qs), qs
+    assert all(any(k.startswith("filter[statuses]") for k in q) for q in qs)
+
+
+@pytest.mark.asyncio
+async def test_upcoming_birthdays():
+    from datetime import date, timedelta
+    from amocrm_mcp.timeutil import now, tz
+    from datetime import datetime as _dt
+    today = now().date()
+
+    def ts(d):  # полночь по часовому поясу аккаунта, как хранит amoCRM
+        return int(_dt(d.year, d.month, d.day, tzinfo=tz()).timestamp())
+    people = {
+        9101: ("Иванова Анна", ts(date(1990, (today + timedelta(days=3)).month, (today + timedelta(days=3)).day))),
+        9102: ("Петров Олег", ts(date(1985, (today + timedelta(days=10)).month, (today + timedelta(days=10)).day))),
+        9103: ("Сидоров Иван", ts(date(1980, (today + timedelta(days=60)).month, (today + timedelta(days=60)).day))),
+        9104: ("Без даты", None),
+        9105: ("Строкой", (today + timedelta(days=5)).strftime("%d.%m.1995")),
+    }
+    saved = {}
+    lids = [i for i, l in MOCK.leads.items() if l["pipeline_id"] == 20 and l["status_id"] == 201][:5]
+    for lid, (cid, (nm, bd)) in zip(lids, people.items()):
+        cf = [{"field_id": 610, "field_name": "Дата рождения", "field_type": "birthday", "values": [{"value": bd}]}] if bd else []
+        MOCK.contacts[cid] = {"id": cid, "name": nm, "custom_fields_values": cf, "_embedded": {"tags": []}}
+        saved[lid] = dict(MOCK.leads[lid])
+        MOCK.leads[lid]["_embedded"] = {**MOCK.leads[lid]["_embedded"], "contacts": [{"id": cid, "is_main": True}]}
+        MOCK.leads[lid]["custom_fields_values"] = [{"field_id": 520, "field_name": "РОП", "field_type": "text", "values": [{"value": "Напольникова"}]}]
+    try:
+        d = await ok("upcoming_birthdays", {"pipeline": "Партнёры", "status": ["Новый"], "days": 30})
+        names = [x["name"] for x in d["items"]]
+        assert names == ["Иванова Анна", "Строкой", "Петров Олег"], d
+        first = d["items"][0]
+        assert first["days_left"] == 3 and first["turns"] == today.year - 1990 + (1 if (today + timedelta(days=3)).year > today.year else 0)
+        assert first["lead_fields"]["РОП"] == "Напольникова" and first["contact_id"] == 9101
+        assert d["without_birthday_count"] >= 1 and any(x["name"] == "Без даты" for x in d["without_birthday"])
+        d3 = await ok("upcoming_birthdays", {"pipeline": "Партнёры", "status": ["Новый"], "exactly_in_days": [3]})
+        assert [x["name"] for x in d3["items"]] == ["Иванова Анна"]
+    finally:
+        for lid, L in saved.items():
+            MOCK.leads[lid] = L
+        for cid in people:
+            MOCK.contacts.pop(cid, None)
+
+
+def test_birthday_parsing():
+    from datetime import date
+    from amocrm_mcp.tools.birthdays import _next_occurrence, _parse_birthday
+    assert _parse_birthday("05.12.1990") == (5, 12, 1990)
+    assert _parse_birthday("1990-12-05") == (5, 12, 1990)
+    assert _parse_birthday("05.12") == (5, 12, None)
+    assert _parse_birthday("ерунда") is None and _parse_birthday(None) is None
+    assert _parse_birthday(253402300800) is None  # невозможная дата
+    assert _next_occurrence(29, 2, date(2027, 2, 1)) == date(2027, 2, 28)
+    assert _next_occurrence(1, 1, date(2026, 12, 20)) == date(2027, 1, 1)

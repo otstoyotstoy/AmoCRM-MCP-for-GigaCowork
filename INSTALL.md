@@ -200,7 +200,7 @@ Windows: путь вида `C:\\amocrm-mcp\\venv\\Scripts\\python.exe`. Ключ
 ## 9. Проверка работы
 
 ```bash
-# 1. Сервер жив (без ключа): {"ok":true,"tools":50,...}
+# 1. Сервер жив (без ключа): {"ok":true,"tools":51,...}
 curl https://mcp.company.ru/health
 
 # 1б. Глубокая проверка: токен amoCRM действует и журнал изменений доступен (200 / 503)

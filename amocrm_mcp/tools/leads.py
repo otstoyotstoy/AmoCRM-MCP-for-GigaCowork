@@ -74,6 +74,11 @@ async def lead_params(f: LeadFilter) -> tuple[dict, Any]:
         pairs = [x for x in pairs if x in by_result] if f.status else by_result
         if not pairs:
             raise AmoError(404, "Под сочетание status и result не подходит ни один этап")
+    if pipes and not pairs:
+        # Только воронка: перечисляем её этапы явно (filter[statuses]) — так amoCRM отвечает стабильно,
+        # тот же путь, что и при поиске по этапу. filter[pipeline_id] на части аккаунтов давал ошибки.
+        pairs = [(pl["id"], s["id"]) for pl in await refs.pipelines() if pl["id"] in pipes
+                 for s in (pl.get("_embedded") or {}).get("statuses") or []]
     pairs = list(dict.fromkeys(pairs))
     status_set = None
     if pairs and len(pairs) <= 40:
