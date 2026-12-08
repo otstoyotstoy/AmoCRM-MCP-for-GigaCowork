@@ -4,6 +4,7 @@ from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError
 from .. import safety
@@ -17,14 +18,14 @@ EntityT = Literal["leads", "contacts", "companies", "customers"]
 
 @tool("tasks", title="Поиск задач")
 async def search_tasks(
-    responsible: Optional[list[Union[int, str]]] = None,
+    responsible: Optional[ListOf[Union[int, str]]] = None,
     state: Literal["open", "completed", "overdue", "all"] = "open",
-    task_type: Optional[list[Union[int, str]]] = Field(None, description="Типы задач (ID или название: Звонок, Встреча, …)"),
-    entity_type: Optional[EntityT] = None, entity_ids: Optional[list[int]] = None,
+    task_type: Optional[ListOf[Union[int, str]]] = Field(None, description="Типы задач (ID или название: Звонок, Встреча, …)"),
+    entity_type: Optional[EntityT] = None, entity_ids: Optional[ListOf[int]] = None,
     due_from: Ref = Field(None, description="Срок выполнения от"), due_to: Ref = Field(None, description="Срок до"),
-    updated_from: Ref = None, updated_to: Ref = None, ids: Optional[list[int]] = None,
+    updated_from: Ref = None, updated_to: Ref = None, ids: Optional[ListOf[int]] = None,
     order_by: Literal["complete_till", "created_at", "id"] = "complete_till", order_dir: Literal["asc", "desc"] = "asc",
-    page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500, export_format: ExportFormat = None,
+    page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500, export_format: ExportFormat = None,
 ) -> str:
     """Задачи по ответственным, статусу (open/completed/overdue/all), типу, привязке к сделке/контакту, сроку.
     overdue — открытые с истёкшим сроком. Срок фильтруется на стороне сервера MCP."""
@@ -53,7 +54,8 @@ async def search_tasks(
     pred = None
     if lo is not None or hi is not None:
         def pred(e):
-            ct = e.get("complete_till") or 0
+            from ..timeutil import ts_num
+            ct = ts_num(e.get("complete_till")) or 0
             return (lo is None or ct >= lo) and (hi is None or ct <= hi)
     c = await refs.ctx()
     return await listing("/tasks", "tasks", p, lambda e: refs.task(e, c), page=page, limit=limit,
@@ -79,7 +81,7 @@ class TaskUpdate(BaseModel):
     task_type: Ref = None
     entity_type: Optional[EntityT] = None
     entity_id: Optional[int] = None
-    is_completed: Optional[bool] = None
+    is_completed: Optional[Bool] = None
     result_text: Optional[str] = None
 
 
@@ -109,7 +111,7 @@ async def _task_body(x: BaseModel) -> dict:
 
 
 @tool("tasks", write=True, title="Создать задачи")
-async def create_tasks(tasks: list[TaskIn]) -> str:
+async def create_tasks(tasks: ListOf[TaskIn]) -> str:
     """Поставить задачи (звонок, встреча и т.д.) по сделкам/контактам/компаниям или без привязки.
     Повторный одинаковый вызов дублей не создаёт."""
     bodies = [await _task_body(t) for t in tasks]
@@ -120,7 +122,7 @@ async def create_tasks(tasks: list[TaskIn]) -> str:
 
 
 @tool("tasks", write=True, title="Изменить задачи")
-async def update_tasks(tasks: list[TaskUpdate], confirm_token: Optional[str] = None) -> str:
+async def update_tasks(tasks: ListOf[TaskUpdate], confirm_token: Optional[str] = None) -> str:
     """Изменить задачи: текст, срок (перенос), ответственного, тип, привязку, выполнить с результатом.
     Отменить: undo_change(op_id)."""
     bodies = [b for b in [await _task_body(t) for t in tasks] if len(b) > 1]
@@ -133,7 +135,7 @@ async def update_tasks(tasks: list[TaskUpdate], confirm_token: Optional[str] = N
 
 
 @tool("tasks", write=True, title="Выполнить задачи")
-async def complete_tasks(task_ids: list[int], result_text: str = "Выполнено",
+async def complete_tasks(task_ids: ListOf[int], result_text: str = "Выполнено",
                          confirm_token: Optional[str] = None) -> str:
     """Отметить задачи выполненными с текстом результата (amoCRM требует результат).
     Отменить (вернуть в работу): undo_change(op_id)."""

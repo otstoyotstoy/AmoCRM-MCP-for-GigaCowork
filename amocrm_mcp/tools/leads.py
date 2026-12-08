@@ -3,6 +3,7 @@ from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from ..config import cfg
@@ -16,14 +17,14 @@ CF = Optional[dict[str, Any]]
 
 class LeadFilter(BaseModel):
     query: Optional[str] = Field(None, description="Полнотекстовый поиск (название, поля, контакты)")
-    ids: Optional[list[int]] = None
-    pipeline: Optional[list[Union[int, str]]] = Field(None, description="Воронки (ID или названия)")
-    status: Optional[list[Union[int, str]]] = Field(None, description="Этапы (ID или названия); ограничиваются воронками из pipeline, если заданы")
+    ids: Optional[ListOf[int]] = None
+    pipeline: Optional[ListOf[Union[int, str]]] = Field(None, description="Воронки (ID или названия)")
+    status: Optional[ListOf[Union[int, str]]] = Field(None, description="Этапы (ID или названия); ограничиваются воронками из pipeline, если заданы")
     result: Optional[Literal["open", "won", "lost", "closed"]] = Field(None, description="open — в работе, won — успешно, lost — не реализовано, closed — won+lost")
-    responsible: Optional[list[Union[int, str]]] = Field(None, description="Ответственные (ID, имя или email)")
-    created_by: Optional[list[Union[int, str]]] = None
-    price_from: Optional[int] = None
-    price_to: Optional[int] = None
+    responsible: Optional[ListOf[Union[int, str]]] = Field(None, description="Ответственные (ID, имя или email)")
+    created_by: Optional[ListOf[Union[int, str]]] = None
+    price_from: Optional[Money] = None
+    price_to: Optional[Money] = None
     created_from: Ref = None
     created_to: Ref = None
     updated_from: Ref = None
@@ -32,10 +33,13 @@ class LeadFilter(BaseModel):
     closed_to: Ref = None
     closest_task_from: Ref = None
     closest_task_to: Ref = None
-    tags: Optional[list[str]] = Field(None, description="Есть хотя бы один из тегов (фильтруется на стороне сервера MCP)")
-    without_tags: Optional[list[str]] = Field(None, description="Нет ни одного из тегов")
-    custom_field_equals: Optional[dict[str, Any]] = Field(None, description="{Название поля: значение} — точное совпадение (фильтруется на стороне сервера MCP)")
-    include_deleted: bool = Field(False, description="Только удалённые сделки (корзина)")
+    tags: Optional[ListOf[str]] = Field(None, description="Есть хотя бы один из тегов (фильтруется на стороне сервера MCP)")
+    without_tags: Optional[ListOf[str]] = Field(None, description="Нет ни одного из тегов")
+    custom_field_equals: Optional[dict[str, Any]] = Field(None, description="{Название поля: значение или список значений} — совпадение без учёта регистра, ё/е, пробелов; числа и даты сравниваются как числа и даты")
+    custom_field_contains: Optional[dict[str, Any]] = Field(None, description="{Название поля: часть текста} — значение поля содержит этот текст (например {\"РОП\": \"Напольникова\"})")
+    custom_field_empty: Optional[ListOf[str]] = Field(None, description="Поля, которые должны быть НЕ заполнены")
+    custom_field_filled: Optional[ListOf[str]] = Field(None, description="Поля, которые должны быть заполнены")
+    include_deleted: Bool = Field(False, description="Только удалённые сделки (корзина)")
 
 
 async def lead_params(f: LeadFilter) -> tuple[dict, Any]:
@@ -59,12 +63,19 @@ async def lead_params(f: LeadFilter) -> tuple[dict, Any]:
     if f.include_deleted:
         p["with"] += ",only_deleted"
 
-    pipes = [await refs.pipeline_id(x) for x in f.pipeline] if f.pipeline else None
+    pipes = list(dict.fromkeys([await refs.pipeline_id(x) for x in f.pipeline])) if f.pipeline else None
     pairs: list[tuple[int, int]] = []
     if f.status:
-        for s in f.status:
+        for st in f.status:
+            found, last_err = [], None
             for pp in (pipes or [None]):
-                pairs += await refs.status_ids(s, pp)
+                try:
+                    found += await refs.status_ids(st, pp)
+                except AmoError as e:  # этапа нет в одной из воронок — это нормально, если он есть в другой
+                    last_err = e
+            if not found:
+                raise last_err or AmoError(404, f"Этап «{st}» не найден")
+            pairs += found
     if f.result:
         closed = (refs.WON, refs.LOST)
         match = {"won": lambda s: s == refs.WON, "lost": lambda s: s == refs.LOST,
@@ -92,29 +103,87 @@ async def lead_params(f: LeadFilter) -> tuple[dict, Any]:
         p["filter[pipeline_id][]"] = pipes
 
     pred = None
-    if status_set or f.tags or f.without_tags or f.custom_field_equals:
-        want = {refs._norm(t) for t in f.tags or []}
-        ban = {refs._norm(t) for t in f.without_tags or []}
-        cf_eq = {refs._norm(k): v for k, v in (f.custom_field_equals or {}).items()}
+    cf_checks = await _cf_checks(f)
+    if status_set or f.tags or f.without_tags or cf_checks:
+        want = {refs._skel(t) for t in f.tags or []}
+        ban = {refs._skel(t) for t in f.without_tags or []}
 
         def pred(e: dict) -> bool:
             if status_set and (e.get("pipeline_id"), e.get("status_id")) not in status_set:
                 return False
-            tags ={refs._norm(t.get("name") or "") for t in (e.get("_embedded") or {}).get("tags") or []}
+            tags = {refs._skel(t) for t in refs._tags(e)}
             if want and not (tags & want):
                 return False
             if ban and tags & ban:
                 return False
-            if cf_eq:
-                vals = {}
-                for cf in e.get("custom_fields_values") or []:
-                    vals[refs._norm(cf.get("field_name") or "")] = [refs._norm(v.get("value")) for v in cf.get("values") or []]
-                    vals[str(cf.get("field_id"))] = vals[refs._norm(cf.get("field_name") or "")]
-                for k, v in cf_eq.items():
-                    if refs._norm(v) not in vals.get(k, []):
+            if cf_checks:
+                by_id = {}
+                for cf in e.get("custom_fields_values") or [] if isinstance(e.get("custom_fields_values"), list) else []:
+                    if isinstance(cf, dict):
+                        by_id[cf.get("field_id")] = [v.get("value") if isinstance(v, dict) else v for v in cf.get("values") or []]
+                for fid, check in cf_checks:
+                    if not check(by_id.get(fid) or []):
                         return False
             return True
     return p, pred
+
+
+def _canon(v: Any, ftype: Optional[str]) -> set[str]:
+    """Значение поля → набор нормализованных представлений для сравнения (текст, число, дата)."""
+    from ..timeutil import _from_ts, parse_dmy
+    if v is None or v == "":
+        return set()
+    if isinstance(v, dict):
+        return {refs._norm(x) for x in v.values() if x not in (None, "")}
+    out = {refs._norm(v), refs._skel(v)}
+    num = None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        num = float(v)
+    else:
+        t = str(v).replace("\u00a0", "").replace(" ", "").replace(",", ".")
+        try:
+            num = float(t)
+        except ValueError:
+            pass
+    if num is not None:
+        out.add(f"n:{num:g}")
+        if ftype in ("date", "date_time", "birthday") or abs(num) > 10_000_000:
+            d = _from_ts(num)
+            if d:
+                out.add(f"d:{d:%Y-%m-%d}")
+    dmy = parse_dmy(v) if not isinstance(v, (int, float)) else None
+    if dmy and dmy[2]:
+        out.add(f"d:{dmy[2]:04d}-{dmy[1]:02d}-{dmy[0]:02d}")
+    if isinstance(v, bool) or refs._norm(v) in ("true", "false", "да", "нет"):
+        out.add("b:" + str(refs._norm(v) in ("true", "да") or v is True))
+    return out
+
+
+async def _cf_checks(f: "LeadFilter") -> list[tuple[int, Any]]:
+    """Условия по полям → [(field_id, проверка(значения))]. Поле ищется по названию в любом написании."""
+    checks: list[tuple[int, Any]] = []
+    if not (f.custom_field_equals or f.custom_field_contains or f.custom_field_empty or f.custom_field_filled):
+        return checks
+    defs = await refs.custom_fields("leads")
+    for key, want in (f.custom_field_equals or {}).items():
+        fd = refs.find_field(defs, key, "leads")
+        ft = fd.get("type")
+        wants = [w for w in (want if isinstance(want, list) else [want])]
+        want_sets = [_canon(w, ft) for w in wants]
+        checks.append((fd["id"], lambda vals, ws=want_sets, ft=ft: any(
+            any(ws_i & _canon(v, ft) for v in vals) for ws_i in ws)))
+    for key, part in (f.custom_field_contains or {}).items():
+        fd = refs.find_field(defs, key, "leads")
+        parts = [refs._norm(x) for x in (part if isinstance(part, list) else [part]) if x not in (None, "")]
+        checks.append((fd["id"], lambda vals, ps=parts: any(
+            any(pp in refs._norm(v if not isinstance(v, dict) else " ".join(map(str, v.values()))) for v in vals) for pp in ps)))
+    for key in f.custom_field_empty or []:
+        fd = refs.find_field(defs, key, "leads")
+        checks.append((fd["id"], lambda vals: not any(v not in (None, "") for v in vals)))
+    for key in f.custom_field_filled or []:
+        fd = refs.find_field(defs, key, "leads")
+        checks.append((fd["id"], lambda vals: any(v not in (None, "") for v in vals)))
+    return checks
 
 
 async def _fmt():
@@ -124,28 +193,31 @@ async def _fmt():
 
 @tool("leads", title="Поиск и выгрузка сделок")
 async def search_leads(
-    query: Optional[str] = None, ids: Optional[list[int]] = None,
-    pipeline: Optional[list[Union[int, str]]] = None, status: Optional[list[Union[int, str]]] = None,
+    query: Optional[str] = None, ids: Optional[ListOf[int]] = None,
+    pipeline: Optional[ListOf[Union[int, str]]] = None, status: Optional[ListOf[Union[int, str]]] = None,
     result: Optional[Literal["open", "won", "lost", "closed"]] = None,
-    responsible: Optional[list[Union[int, str]]] = None,
-    price_from: Optional[int] = None, price_to: Optional[int] = None,
+    responsible: Optional[ListOf[Union[int, str]]] = None,
+    price_from: Optional[Money] = None, price_to: Optional[Money] = None,
     created_from: Ref = None, created_to: Ref = None, updated_from: Ref = None, updated_to: Ref = None,
     closed_from: Ref = None, closed_to: Ref = None,
-    tags: Optional[list[str]] = None, without_tags: Optional[list[str]] = None,
-    custom_field_equals: CF = None, include_deleted: bool = False,
+    tags: Optional[ListOf[str]] = None, without_tags: Optional[ListOf[str]] = None,
+    custom_field_equals: CF = None, custom_field_contains: CF = None,
+    custom_field_empty: Optional[ListOf[str]] = None, custom_field_filled: Optional[ListOf[str]] = None,
+    include_deleted: Bool = False,
     order_by: Literal["created_at", "updated_at", "id"] = "updated_at", order_dir: Literal["asc", "desc"] = "desc",
-    page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500,
+    page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500,
     export_format: ExportFormat = None,
 ) -> str:
     """Найти сделки по любым условиям: воронка, этап, результат (open/won/lost), ответственный, бюджет,
-    даты создания/изменения/закрытия, теги, значения полей, текстовый поиск.
+    даты создания/изменения/закрытия, теги, значения полей (точно, по части текста, заполнено/пусто), текстовый поиск.
     Постранично (page/limit ≤250), fetch_all=true — все подряд до max_items, export_format — файл со всеми записями.
     Воронки, этапы и ответственных можно указывать названиями."""
     f = LeadFilter(query=query, ids=ids, pipeline=pipeline, status=status, result=result, responsible=responsible,
                    price_from=price_from, price_to=price_to, created_from=created_from, created_to=created_to,
                    updated_from=updated_from, updated_to=updated_to, closed_from=closed_from, closed_to=closed_to,
                    tags=tags, without_tags=without_tags, custom_field_equals=custom_field_equals,
-                   include_deleted=include_deleted)
+                   custom_field_contains=custom_field_contains, custom_field_empty=custom_field_empty,
+                   custom_field_filled=custom_field_filled, include_deleted=include_deleted)
     p, pred = await lead_params(f)
     order(p, order_by, order_dir)
     return await listing("/leads", "leads", p, await _fmt(), page=page, limit=limit, fetch_all=fetch_all,
@@ -153,43 +225,47 @@ async def search_leads(
 
 
 @tool("leads", title="Карточка сделки")
-async def get_lead(lead_id: int, with_notes: bool = False, with_tasks: bool = False) -> str:
+async def get_lead(lead_id: int, with_notes: Bool = False, with_tasks: Bool = False) -> str:
     """Полная карточка сделки: поля, контакты (с телефонами), компания, теги; опционально последние примечания и задачи."""
     e = await amo.get(f"/leads/{lead_id}", {"with": "contacts,catalog_elements,loss_reason,source_id"})
     if not e:
         raise AmoError(404, f"Сделка {lead_id} не найдена")
     c = await refs.ctx(need_leads=True)
-    r = refs.lead(e, c)
-    emb = e.get("_embedded") or {}
-    if emb.get("contacts"):
-        ids = [x["id"] for x in emb["contacts"]]
-        main = next((x["id"] for x in emb["contacts"] if x.get("is_main")), None)
+    from .common import safe_formatter as _sf
+    r = _sf(lambda x: refs.lead(x, c))(e)
+    from .common import safe_formatter
+    emb_contacts = [x for x in refs._emb(e, "contacts") if x.get("id")]
+    if emb_contacts:
+        ids = [x["id"] for x in emb_contacts]
+        main = next((x["id"] for x in emb_contacts if x.get("is_main")), None)
         cs, _ = await amo.list_page("/contacts", "contacts", {"filter[id][]": ids}, limit=50)
-        r["contacts"] = [{**refs.contact(x, c), **({"is_main": True} if x["id"] == main else {})} for x in cs]
-    if emb.get("companies"):
-        co = await amo.get(f"/companies/{emb['companies'][0]['id']}")
+        fc = safe_formatter(lambda x: refs.contact(x, c))
+        r["contacts"] = [{**fc(x), **({"is_main": True} if x.get("id") == main else {})} for x in cs]
+    comps = [x for x in refs._emb(e, "companies") if x.get("id")]
+    if comps:
+        co = await amo.get(f"/companies/{comps[0]['id']}")
         if co:
-            r["company"] = refs.company(co, c)
-    if emb.get("catalog_elements"):
-        r["catalog_elements"] = emb["catalog_elements"]
+            r["company"] = safe_formatter(lambda x: refs.company(x, c))(co)
+    if refs._emb(e, "catalog_elements"):
+        r["catalog_elements"] = refs._emb(e, "catalog_elements")
     if with_notes:
         ns, _ = await amo.list_page(f"/leads/{lead_id}/notes", "notes", {"order[updated_at]": "desc"}, limit=20)
-        r["notes"] = [refs.note(n, c) for n in ns]
+        r["notes"] = [safe_formatter(lambda x: refs.note(x, c))(n) for n in ns]
     if with_tasks:
         ts, _ = await amo.list_page("/tasks", "tasks", {"filter[entity_type]": "leads", "filter[entity_id][]": [lead_id]}, limit=50)
-        r["tasks"] = [refs.task(t, c) for t in ts]
+        r["tasks"] = [safe_formatter(lambda x: refs.task(x, c))(t) for t in ts]
     return out(r)
 
 
 class LeadIn(BaseModel):
     name: Optional[str] = Field(None, description="Название сделки")
-    price: Optional[int] = Field(None, description="Бюджет")
+    price: Optional[Money] = Field(None, description="Бюджет")
     pipeline: Ref = Field(None, description="Воронка (ID или название), по умолчанию основная")
     status: Ref = Field(None, description="Этап (ID или название)")
     responsible: Ref = Field(None, description="Ответственный (ID, имя или email)")
-    tags: Optional[list[str]] = None
+    tags: Optional[ListOf[str]] = None
     custom_fields: CF = Field(None, description="{Название/ID поля: значение}")
-    contact_ids: Optional[list[int]] = Field(None, description="Привязать существующие контакты (первый — основной)")
+    contact_ids: Optional[ListOf[int]] = Field(None, description="Привязать существующие контакты (первый — основной)")
     company_id: Optional[int] = None
     created_at: Ref = None
 
@@ -197,14 +273,14 @@ class LeadIn(BaseModel):
 class LeadUpdate(BaseModel):
     id: int
     name: Optional[str] = None
-    price: Optional[int] = None
+    price: Optional[Money] = None
     pipeline: Ref = Field(None, description="Перенести в воронку")
     status: Ref = Field(None, description="Перевести на этап (ID или название; 'won'/'lost' — закрыть)")
     responsible: Ref = None
     loss_reason: Ref = Field(None, description="Причина отказа (для status=lost)")
-    tags_to_add: Optional[list[str]] = None
-    tags_to_delete: Optional[list[str]] = None
-    tags_replace: Optional[list[str]] = Field(None, description="Заменить все теги этим списком ([] — снять все)")
+    tags_to_add: Optional[ListOf[str]] = None
+    tags_to_delete: Optional[ListOf[str]] = None
+    tags_replace: Optional[ListOf[str]] = Field(None, description="Заменить все теги этим списком ([] — снять все)")
     custom_fields: CF = None
     closed_at: Ref = None
 
@@ -275,7 +351,7 @@ async def link_after_create(entity: str, eid: int, contact_ids=None, company_id=
 
 
 @tool("leads", write=True, title="Создать сделки")
-async def create_leads(leads: list[LeadIn]) -> str:
+async def create_leads(leads: ListOf[LeadIn]) -> str:
     """Создать одну или несколько сделок (пачками по 50). Можно сразу привязать существующие контакты/компанию,
     задать этап, ответственного, теги и любые поля. Повторный одинаковый вызов в течение нескольких минут
     дублей не создаёт."""
@@ -332,7 +408,7 @@ async def person_body(entity: str, x: BaseModel) -> dict:
 
 
 @tool("leads", write=True, title="Создать сделку с контактом и компанией")
-async def create_leads_complex(leads: list[ComplexLeadIn]) -> str:
+async def create_leads_complex(leads: ListOf[ComplexLeadIn]) -> str:
     """Создать сделки вместе с НОВЫМИ контактом и/или компанией одним запросом (например, заявка с сайта).
     Если контакт уже есть в CRM — используйте create_leads с contact_ids. Повторный одинаковый вызов
     дублей не создаёт."""
@@ -352,7 +428,7 @@ async def create_leads_complex(leads: list[ComplexLeadIn]) -> str:
 
 
 @tool("leads", write=True, title="Изменить сделки")
-async def update_leads(leads: list[LeadUpdate], confirm_token: Optional[str] = None) -> str:
+async def update_leads(leads: ListOf[LeadUpdate], confirm_token: Optional[str] = None) -> str:
     """Изменить одну или много сделок: название, бюджет, воронку/этап, ответственного, поля, теги
     (добавить/снять/заменить), причину отказа. Передавайте только то, что меняется.
     Этап ищется в текущей воронке сделки (чтобы перенести в другую — укажите pipeline).
@@ -374,7 +450,7 @@ async def update_leads(leads: list[LeadUpdate], confirm_token: Optional[str] = N
 
 
 @tool("leads", write=True, title="Закрыть сделки")
-async def close_leads(lead_ids: list[int], outcome: Literal["won", "lost"],
+async def close_leads(lead_ids: ListOf[int], outcome: Literal["won", "lost"],
                       loss_reason: Ref = None, comment: Optional[str] = None,
                       confirm_token: Optional[str] = None) -> str:
     """Закрыть сделки как успешные (won) или нереализованные (lost, можно с причиной отказа).
@@ -403,10 +479,10 @@ class LeadChanges(BaseModel):
     pipeline: Ref = None
     status: Ref = None
     responsible: Ref = None
-    price: Optional[int] = None
+    price: Optional[Money] = None
     loss_reason: Ref = None
-    tags_to_add: Optional[list[str]] = None
-    tags_to_delete: Optional[list[str]] = None
+    tags_to_add: Optional[ListOf[str]] = None
+    tags_to_delete: Optional[ListOf[str]] = None
     custom_fields: CF = None
 
 
@@ -420,7 +496,7 @@ def _filter_is_empty(f: Optional[LeadFilter]) -> bool:
 
 @tool("leads", write=True, destructive=True, title="Массовое изменение сделок")
 async def bulk_update_leads(changes: LeadChanges, filter: Optional[LeadFilter] = None,
-                            lead_ids: Optional[list[int]] = None, add_note: Optional[str] = None,
+                            lead_ids: Optional[ListOf[int]] = None, add_note: Optional[str] = None,
                             confirm_token: Optional[str] = None) -> str:
     """Применить одни и те же изменения ко всем сделкам по фильтру (или списку lead_ids): перенести на этап,
     сменить ответственного, добавить/снять теги, заполнить поле.

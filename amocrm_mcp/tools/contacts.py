@@ -3,6 +3,7 @@ from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from .. import safety
@@ -15,10 +16,20 @@ CF = Optional[dict[str, Any]]
 Many = Optional[Union[str, list[str]]]
 
 
+def phone_query(q: Any) -> Optional[str]:
+    """«+7 (999) 123-45-67», «8 999 123 45 67» → «9991234567»: amoCRM ищет телефоны по цифрам,
+    а скобки, пробелы и 8/+7 в начале мешают найти совпадение."""
+    s = str(q or "").strip()
+    if not s or not __import__("re").fullmatch(r"[+\d\s()\-.]{7,}", s):
+        return None
+    d = "".join(ch for ch in s if ch.isdigit())
+    return d[-10:] if len(d) >= 10 else (d if len(d) >= 5 else None)
+
+
 async def _params(query, ids, responsible, created_from, created_to, updated_from, updated_to, with_):
     p: dict[str, Any] = {"with": with_}
     if query:
-        p["query"] = query
+        p["query"] = phone_query(query) or str(query).strip()
     if ids:
         p["filter[id][]"] = ids
     if responsible:
@@ -40,12 +51,12 @@ def _tag_pred(tags):
 @tool("contacts", title="Поиск и выгрузка контактов")
 async def search_contacts(
     query: Optional[str] = Field(None, description="Поиск по имени, телефону, email и полям"),
-    ids: Optional[list[int]] = None, responsible: Optional[list[Union[int, str]]] = None,
-    tags: Optional[list[str]] = None,
+    ids: Optional[ListOf[int]] = None, responsible: Optional[ListOf[Union[int, str]]] = None,
+    tags: Optional[ListOf[str]] = None,
     created_from: Ref = None, created_to: Ref = None, updated_from: Ref = None, updated_to: Ref = None,
-    with_leads: bool = False,
+    with_leads: Bool = False,
     order_by: Literal["created_at", "updated_at", "id"] = "updated_at", order_dir: Literal["asc", "desc"] = "desc",
-    page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500, export_format: ExportFormat = None,
+    page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500, export_format: ExportFormat = None,
 ) -> str:
     """Найти контакты (по телефону — в любом формате, по email, имени), отфильтровать по ответственному,
     тегам, датам. Постранично, все сразу (fetch_all) или файлом (export_format)."""
@@ -65,11 +76,13 @@ async def get_contact(contact_id: int) -> str:
     if not e:
         raise AmoError(404, f"Контакт {contact_id} не найден")
     c = await refs.ctx(need_leads=True)
-    r = refs.contact(e, c)
+    from .common import safe_formatter
+    r = safe_formatter(lambda x: refs.contact(x, c))(e)
     lids = r.get("lead_ids") or []
     if lids:
         got, _ = await amo.list_page("/leads", "leads", {"filter[id][]": lids[:250]}, limit=250)
-        r["leads"] = [{k: v for k, v in refs.lead(x, c).items() if k in ("id", "name", "price", "pipeline", "status", "responsible", "updated_at")} for x in got]
+        fl = safe_formatter(lambda x: refs.lead(x, c))
+        r["leads"] = [{k: v for k, v in fl(x).items() if k in ("id", "name", "price", "pipeline", "status", "responsible", "updated_at", "format_warning")} for x in got]
     return out(r)
 
 
@@ -80,10 +93,10 @@ class ContactIn(BaseModel):
     phone: Many = Field(None, description="Телефон или список телефонов")
     email: Many = None
     responsible: Ref = None
-    tags: Optional[list[str]] = None
+    tags: Optional[ListOf[str]] = None
     custom_fields: CF = None
     company_id: Optional[int] = Field(None, description="Привязать к компании")
-    lead_ids: Optional[list[int]] = Field(None, description="Привязать к сделкам")
+    lead_ids: Optional[ListOf[int]] = Field(None, description="Привязать к сделкам")
 
 
 class ContactUpdate(BaseModel):
@@ -93,11 +106,11 @@ class ContactUpdate(BaseModel):
     last_name: Optional[str] = None
     phone: Many = Field(None, description="Телефон(ы). По умолчанию ДОБАВЛЯЮТСЯ к существующим")
     email: Many = Field(None, description="Email. По умолчанию ДОБАВЛЯЮТСЯ к существующим")
-    replace_phones: bool = Field(False, description="true — заменить все телефоны переданными (старые удалятся)")
-    replace_emails: bool = Field(False, description="true — заменить все email переданными")
+    replace_phones: Bool = Field(False, description="true — заменить все телефоны переданными (старые удалятся)")
+    replace_emails: Bool = Field(False, description="true — заменить все email переданными")
     responsible: Ref = None
-    tags_to_add: Optional[list[str]] = None
-    tags_to_delete: Optional[list[str]] = None
+    tags_to_add: Optional[ListOf[str]] = None
+    tags_to_delete: Optional[ListOf[str]] = None
     custom_fields: CF = None
 
 
@@ -148,7 +161,8 @@ async def _find_existing_contact(x) -> Optional[int]:
     phones = [x.phone] if isinstance(x.phone, str) else (x.phone or [])
     emails = [x.email] if isinstance(x.email, str) else (x.email or [])
     for key, code in [(p, "PHONE") for p in phones] + [(e, "EMAIL") for e in emails]:
-        found, _ = await amo.list_page("/contacts", "contacts", {"query": key}, limit=10)
+        q = (phone_query(key) if code == "PHONE" else None) or str(key).strip()
+        found, _ = await amo.list_page("/contacts", "contacts", {"query": q}, limit=10)
         want = _digits(key) if code == "PHONE" else str(key).strip().lower()
         for c in found:
             vals = refs.cf_by_code(c.get("custom_fields_values"), code)
@@ -158,7 +172,7 @@ async def _find_existing_contact(x) -> Optional[int]:
 
 
 @tool("contacts", write=True, title="Создать контакты")
-async def create_contacts(contacts: list[ContactIn], skip_duplicates_by_phone: bool = True) -> str:
+async def create_contacts(contacts: ListOf[ContactIn], skip_duplicates_by_phone: Bool = True) -> str:
     """Создать контакты. По умолчанию НЕ создаёт контакт, если в CRM уже есть контакт с таким же телефоном
     или email (вернёт его ID в already_existed). Отключить проверку: skip_duplicates_by_phone=false."""
     existing, todo = [], []
@@ -203,7 +217,7 @@ async def _update_people(entity: str, tool_name: str, items: list, confirm_token
 
 
 @tool("contacts", write=True, title="Изменить контакты")
-async def update_contacts(contacts: list[ContactUpdate], confirm_token: Optional[str] = None) -> str:
+async def update_contacts(contacts: ListOf[ContactUpdate], confirm_token: Optional[str] = None) -> str:
     """Изменить контакты: имя, телефоны, email, ответственного, поля, теги. Только изменяемые поля.
     Новые телефоны/email ДОБАВЛЯЮТСЯ к существующим (заменить — replace_phones/replace_emails=true).
     Отменить: undo_change(op_id)."""
@@ -214,11 +228,11 @@ async def update_contacts(contacts: list[ContactUpdate], confirm_token: Optional
 
 @tool("companies", title="Поиск и выгрузка компаний")
 async def search_companies(
-    query: Optional[str] = None, ids: Optional[list[int]] = None,
-    responsible: Optional[list[Union[int, str]]] = None, tags: Optional[list[str]] = None,
+    query: Optional[str] = None, ids: Optional[ListOf[int]] = None,
+    responsible: Optional[ListOf[Union[int, str]]] = None, tags: Optional[ListOf[str]] = None,
     created_from: Ref = None, created_to: Ref = None, updated_from: Ref = None, updated_to: Ref = None,
     order_by: Literal["created_at", "updated_at", "id"] = "updated_at", order_dir: Literal["asc", "desc"] = "desc",
-    page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500, export_format: ExportFormat = None,
+    page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500, export_format: ExportFormat = None,
 ) -> str:
     """Найти компании по названию/телефону/полям, ответственному, тегам, датам. Постранично, все или файлом."""
     p = await _params(query, ids, responsible, created_from, created_to, updated_from, updated_to, "contacts,leads")
@@ -236,13 +250,15 @@ async def get_company(company_id: int) -> str:
     if not e:
         raise AmoError(404, f"Компания {company_id} не найдена")
     c = await refs.ctx(need_leads=True)
-    r = refs.company(e, c)
+    from .common import safe_formatter
+    r = safe_formatter(lambda x: refs.company(x, c))(e)
     if r.get("contact_ids"):
         got, _ = await amo.list_page("/contacts", "contacts", {"filter[id][]": r["contact_ids"][:250]}, limit=250)
-        r["contacts"] = [refs.contact(x, c) for x in got]
+        r["contacts"] = [safe_formatter(lambda x: refs.contact(x, c))(x) for x in got]
     if r.get("lead_ids"):
         got, _ = await amo.list_page("/leads", "leads", {"filter[id][]": r["lead_ids"][:250]}, limit=250)
-        r["leads"] = [{k: v for k, v in refs.lead(x, c).items() if k in ("id", "name", "price", "pipeline", "status", "responsible")} for x in got]
+        fl = safe_formatter(lambda x: refs.lead(x, c))
+        r["leads"] = [{k: v for k, v in fl(x).items() if k in ("id", "name", "price", "pipeline", "status", "responsible", "format_warning")} for x in got]
     return out(r)
 
 
@@ -253,10 +269,10 @@ class CompanyIn(BaseModel):
     web: Many = None
     address: Many = None
     responsible: Ref = None
-    tags: Optional[list[str]] = None
+    tags: Optional[ListOf[str]] = None
     custom_fields: CF = Field(None, description="Например ИНН, КПП, реквизиты — по названию поля")
-    contact_ids: Optional[list[int]] = None
-    lead_ids: Optional[list[int]] = None
+    contact_ids: Optional[ListOf[int]] = None
+    lead_ids: Optional[ListOf[int]] = None
 
 
 class CompanyUpdate(BaseModel):
@@ -264,18 +280,18 @@ class CompanyUpdate(BaseModel):
     name: Optional[str] = None
     phone: Many = Field(None, description="По умолчанию ДОБАВЛЯЮТСЯ к существующим")
     email: Many = Field(None, description="По умолчанию ДОБАВЛЯЮТСЯ к существующим")
-    replace_phones: bool = False
-    replace_emails: bool = False
+    replace_phones: Bool = False
+    replace_emails: Bool = False
     web: Many = None
     address: Many = None
     responsible: Ref = None
-    tags_to_add: Optional[list[str]] = None
-    tags_to_delete: Optional[list[str]] = None
+    tags_to_add: Optional[ListOf[str]] = None
+    tags_to_delete: Optional[ListOf[str]] = None
     custom_fields: CF = None
 
 
 @tool("companies", write=True, title="Создать компании")
-async def create_companies(companies: list[CompanyIn]) -> str:
+async def create_companies(companies: ListOf[CompanyIn]) -> str:
     """Создать компании с телефонами, сайтом, адресом, полями; сразу привязать контакты и сделки.
     Повторный одинаковый вызов дублей не создаёт."""
     body = []
@@ -296,7 +312,7 @@ async def create_companies(companies: list[CompanyIn]) -> str:
 
 
 @tool("companies", write=True, title="Изменить компании")
-async def update_companies(companies: list[CompanyUpdate], confirm_token: Optional[str] = None) -> str:
+async def update_companies(companies: ListOf[CompanyUpdate], confirm_token: Optional[str] = None) -> str:
     """Изменить компании: название, телефоны/email (по умолчанию добавляются к существующим), сайт, адрес,
     ответственного, поля, теги. Отменить: undo_change(op_id)."""
     return out(await _update_people("companies", "update_companies", companies, confirm_token))

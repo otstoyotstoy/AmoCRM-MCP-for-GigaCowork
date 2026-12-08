@@ -4,6 +4,7 @@ from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from ..config import cfg
@@ -29,8 +30,8 @@ def _unsorted(e: dict) -> dict:
 
 
 @tool("unsorted", title="Неразобранное")
-async def list_unsorted(category: Optional[list[Literal["sip", "mail", "forms", "chats"]]] = None,
-                        pipeline: Ref = None, page: int = 1, limit: int = 50, fetch_all: bool = False) -> str:
+async def list_unsorted(category: Optional[ListOf[Literal["sip", "mail", "forms", "chats"]]] = None,
+                        pipeline: Ref = None, page: int = 1, limit: int = 50, fetch_all: Bool = False) -> str:
     """Заявки в «Неразобранном»: звонки, письма, формы, чаты, ожидающие разбора."""
     p: dict[str, Any] = {"order[created_at]": "desc"}
     if category:
@@ -41,7 +42,7 @@ async def list_unsorted(category: Optional[list[Literal["sip", "mail", "forms", 
 
 
 @tool("unsorted", write=True, destructive=True, title="Разобрать неразобранное")
-async def process_unsorted(uids: list[str], action: Literal["accept", "decline"],
+async def process_unsorted(uids: ListOf[str], action: Literal["accept", "decline"],
                            user: Ref = None, status: Ref = None, pipeline: Ref = None,
                            confirm_token: Optional[str] = None) -> str:
     """Принять заявки из «Неразобранного» (создаются сделка и контакт, можно сразу на этап status)
@@ -97,7 +98,7 @@ class UnsortedFormIn(BaseModel):
     contact_name: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
-    price: Optional[int] = None
+    price: Optional[Money] = None
     form_name: str = "MCP"
     form_page: str = "mcp"
     pipeline: Ref = None
@@ -105,7 +106,7 @@ class UnsortedFormIn(BaseModel):
 
 
 @tool("unsorted", write=True, title="Создать заявку в неразобранном")
-async def create_unsorted_forms(forms: list[UnsortedFormIn]) -> str:
+async def create_unsorted_forms(forms: ListOf[UnsortedFormIn]) -> str:
     """Создать заявки в «Неразобранном» (как с формы сайта) — менеджеры разберут их вручную."""
     body = []
     now = int(time.time())
@@ -141,10 +142,10 @@ async def create_unsorted_forms(forms: list[UnsortedFormIn]) -> str:
 # ------------------------------------------------------------------ покупатели
 
 @tool("customers", title="Поиск покупателей")
-async def search_customers(query: Optional[str] = None, ids: Optional[list[int]] = None,
-                           responsible: Optional[list[Union[int, str]]] = None,
+async def search_customers(query: Optional[str] = None, ids: Optional[ListOf[int]] = None,
+                           responsible: Optional[ListOf[Union[int, str]]] = None,
                            next_date_from: Ref = None, next_date_to: Ref = None,
-                           page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500,
+                           page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500,
                            export_format: ExportFormat = None) -> str:
     """Покупатели (режим «Покупатели» в amoCRM должен быть включён): поиск, ожидаемые покупки по дате."""
     p: dict[str, Any] = {"with": "contacts,companies"}
@@ -163,17 +164,17 @@ async def search_customers(query: Optional[str] = None, ids: Optional[list[int]]
 class CustomerIn(BaseModel):
     id: Optional[int] = Field(None, description="Есть id — обновить, нет — создать")
     name: Optional[str] = None
-    next_price: Optional[int] = None
+    next_price: Optional[Money] = None
     next_date: Ref = None
     responsible: Ref = None
     status_id: Optional[int] = None
     periodicity: Optional[int] = Field(None, description="Периодичность покупок в днях")
-    tags_to_add: Optional[list[str]] = None
+    tags_to_add: Optional[ListOf[str]] = None
     custom_fields: CF = None
 
 
 @tool("customers", write=True, title="Создать/изменить покупателей")
-async def save_customers(customers: list[CustomerIn], confirm_token: Optional[str] = None) -> str:
+async def save_customers(customers: ListOf[CustomerIn], confirm_token: Optional[str] = None) -> str:
     """Создать новых или изменить существующих покупателей (с id). Теги добавляются к существующим.
     Изменения записываются в журнал."""
     new, upd = [], []
@@ -227,8 +228,8 @@ async def list_catalogs() -> str:
 
 
 @tool("catalogs", title="Элементы списка")
-async def search_catalog_elements(catalog_id: int, query: Optional[str] = None, ids: Optional[list[int]] = None,
-                                  page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500,
+async def search_catalog_elements(catalog_id: int, query: Optional[str] = None, ids: Optional[ListOf[int]] = None,
+                                  page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500,
                                   export_format: ExportFormat = None) -> str:
     """Элементы списка (например, товары с ценой и артикулом)."""
     p: dict[str, Any] = {}
@@ -249,7 +250,7 @@ class ElementIn(BaseModel):
 
 
 @tool("catalogs", write=True, title="Создать/изменить элементы списка")
-async def save_catalog_elements(catalog_id: int, elements: list[ElementIn],
+async def save_catalog_elements(catalog_id: int, elements: ListOf[ElementIn],
                                 confirm_token: Optional[str] = None) -> str:
     """Добавить новые или изменить существующие элементы списка (товары и т.п.). Изменения — в журнал."""
     new, upd = [], []

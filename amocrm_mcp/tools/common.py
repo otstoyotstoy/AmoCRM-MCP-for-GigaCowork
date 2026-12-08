@@ -28,6 +28,21 @@ def safe_formatter(formatter: Callable[[dict], dict]) -> Callable[[dict], dict]:
     return f
 
 
+def safe_predicate(pred: Callable[[dict], bool] | None) -> Callable[[dict], bool] | None:
+    """Ошибка проверки условия на одной записи = запись не подходит (а не падение всего поиска)."""
+    if pred is None:
+        return None
+
+    def f(x: dict) -> bool:
+        try:
+            return bool(pred(x))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Условие фильтра не проверено для записи %s: %s: %s",
+                        x.get("id") if isinstance(x, dict) else "?", type(e).__name__, e)
+            return False
+    return f
+
+
 def date_range(params: dict, field: str, frm: Any, to: Any) -> None:
     from ..timeutil import to_ts
     a, b = to_ts(frm), to_ts(to, end_of_day=True)
@@ -47,6 +62,9 @@ async def listing(path: str, key: str, params: dict, formatter: Callable[[dict],
                   export_format: ExportFormat = None, export_name: str = "export",
                   predicate: Callable[[dict], bool] | None = None, extra: dict | None = None) -> str:
     formatter = safe_formatter(formatter)
+    predicate = safe_predicate(predicate)
+    page = max(1, int(page or 1))
+    limit = max(1, min(int(limit or 50), 250))
     started = time.monotonic()
     if export_format:
         raw, truncated = await amo.list_all(path, key, params, max_items=cfg.max_fetch_items, predicate=predicate,

@@ -1,11 +1,13 @@
 """Справочники аккаунта (кэш), поиск ID по названиям, преобразование полей и компактное форматирование."""
 from __future__ import annotations
 
+import difflib
+import re
 import time
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from .client import AmoError, amo
-from .timeutil import fmt, fmt_date, to_ts
+from .timeutil import fmt, fmt_date, to_ts, ts_num
 
 TTL = 300
 WON, LOST = 142, 143
@@ -34,8 +36,73 @@ async def _cached(key: str, loader):
     return data
 
 
+_QUOTES = re.compile(r"[«»“”„‟\"'`´‘’‚‛]")
+_DASHES = re.compile(r"[‐‑‒–—―−]")
+_EDGE_PUNCT = re.compile(r"^[\s.,:;!?*_]+|[\s.,:;!?*_]+$")
+_AROUND_SEP = re.compile(r"\s*([/\\|+&-])\s*")
+# латинские буквы, которые выглядят как кириллица (раскладка, копирование из документов)
+_LAT2CYR = str.maketrans("aceopxyktmbh", "асеорхуктмвн")
+
+
 def _norm(s: Any) -> str:
-    return " ".join(str(s).strip().lower().replace("ё", "е").split())
+    """Нормализация для сравнения названий: регистр, ё/е, кавычки, виды тире, лишние пробелы, знаки по краям."""
+    if s is None:
+        return ""
+    t = str(s).replace("\u00a0", " ").lower().replace("ё", "е")
+    t = _QUOTES.sub("", _DASHES.sub("-", t))
+    t = _AROUND_SEP.sub(r"\1", t)
+    return _EDGE_PUNCT.sub("", " ".join(t.split()))
+
+
+def _skel(s: Any) -> str:
+    """Ещё грубее: латиница-двойники → кириллица, без пробелов и пунктуации (для «Пaртнёры», «Отдел-продаж»)."""
+    return re.sub(r"[\W_]+", "", _norm(s).translate(_LAT2CYR))
+
+
+def match(value: Any, items: Iterable[Any], key: Callable[[Any], Iterable[Any]]) -> tuple[str, list]:
+    """Ищет value среди items по ключам key(item). Возвращает (как_нашли, найденные) по первому уровню,
+    где есть совпадения: exact → loose (регистр/кавычки/двойники) → prefix (начало слова) → part (часть)
+    → typo (одна-две буквы опечатки, только если вариант единственный). ([], если ничего)."""
+    items = list(items)
+    v, vs = _norm(value), _skel(value)
+    if not v:
+        return "none", []
+    keyed = [(it, [k for k in key(it) if k not in (None, "")]) for it in items]
+    tiers: list[tuple[str, Callable[[str], bool]]] = [
+        ("exact", lambda k: _norm(k) == v),
+        ("loose", lambda k: bool(vs) and _skel(k) == vs),
+        ("prefix", lambda k: len(v) >= 3 and (any(w.startswith(v) for w in [_norm(k)] + _norm(k).split())
+                             or (len(v.split()) > 1 and all(any(w.startswith(x) for w in _norm(k).split()) for x in v.split())))),
+        ("part", lambda k: len(v) >= 3 and (v in _norm(k) or (len(vs) >= 3 and vs in _skel(k)))),
+    ]
+    for name, test in tiers:
+        hit = [it for it, ks in keyed if any(test(k) for k in ks)]
+        if hit:
+            return name, hit
+    if len(vs) >= 4:
+        scored = sorted(((max(difflib.SequenceMatcher(None, vs, _skel(k)).ratio() for k in ks), it)
+                         for it, ks in keyed if ks), key=lambda x: -x[0])
+        if scored and scored[0][0] >= 0.8 and (len(scored) == 1 or scored[1][0] < scored[0][0] - 0.1):
+            return "typo", [scored[0][1]]
+    return "none", []
+
+
+def require_exact(kind: str, value: Any, *names: Any) -> None:
+    """Для изменения и удаления настроек (воронки, этапы, поля) — только точное название или ID:
+    поиск по части слова или с опечаткой здесь мог бы задеть не тот объект."""
+    if _as_int(value) is not None:
+        return
+    if any(n not in (None, "") and _skel(n) == _skel(value) for n in names):
+        return
+    raise AmoError(400, f"{kind} «{value}» не совпадает точно ни с одним названием (ближайшее: «{names[0]}»). "
+                        f"Для изменения или удаления настроек укажите точное название или ID. Ничего не изменено.")
+
+
+def suggestions(value: Any, names: Iterable[Any], n: int = 5) -> list[str]:
+    names = [str(x) for x in names if x not in (None, "")]
+    by_skel = {_skel(x): x for x in names}
+    close = difflib.get_close_matches(_skel(value), list(by_skel), n=n, cutoff=0.5)
+    return [by_skel[c] for c in close]
 
 
 # ---------------------------------------------------------------- загрузчики
@@ -82,18 +149,15 @@ async def task_types() -> list[dict]:
 # ---------------------------------------------------------------- поиск ID по названию
 
 def _pick(kind: str, value: Any, items: list[dict], names: list[str]) -> dict:
-    v = _norm(value)
-    exact = [it for it in items if any(_norm(it.get(n) or "") == v for n in names)]
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        raise AmoError(400, f"{kind} «{value}» неоднозначно: " + ", ".join(f"{i.get('name')} (id {i['id']})" for i in exact[:10]))
-    part = [it for it in items if any(v in _norm(it.get(n) or "") for n in names)]
-    if len(part) == 1:
-        return part[0]
-    if part:
-        raise AmoError(400, f"{kind} «{value}» неоднозначно, уточните: " + ", ".join(f"{i.get('name')} (id {i['id']})" for i in part[:10]))
-    raise AmoError(404, f"{kind} «{value}» не найден(а). Доступно: " + ", ".join(f"{i.get('name')} (id {i['id']})" for i in items[:30]))
+    how, hit = match(value, items, lambda it: [it.get(n) for n in names])
+    if len(hit) == 1:
+        return hit[0]
+    if hit:
+        raise AmoError(400, f"{kind} «{value}» неоднозначно, уточните: " +
+                       ", ".join(f"{i.get('name')} (id {i.get('id')})" for i in hit[:10]))
+    sug = suggestions(value, [it.get(names[0]) for it in items])
+    raise AmoError(404, f"{kind} «{value}» не найден(а)." + (f" Возможно: {', '.join(sug)}." if sug else "") +
+                   " Доступно: " + ", ".join(f"{i.get('name')} (id {i.get('id')})" for i in items[:30]))
 
 
 def _as_int(v: Any) -> int | None:
@@ -134,20 +198,17 @@ async def status_ids(value: Any, pipeline: Any = None) -> list[tuple[int, int]]:
     sid = _as_int(value)
     if sid is None and _norm(value) in _STATUS_ALIASES:
         sid = _STATUS_ALIASES[_norm(value)]
-    pairs: list[tuple[int, int]] = []
-    for p in scope:
-        for s in (p.get("_embedded") or {}).get("statuses") or []:
-            if (sid is not None and s["id"] == sid) or (sid is None and _norm(s["name"]) == _norm(value)):
-                pairs.append((p["id"], s["id"]))
-    if not pairs and sid is None:
-        for p in scope:
-            for s in (p.get("_embedded") or {}).get("statuses") or []:
-                if _norm(value) in _norm(s["name"]):
-                    pairs.append((p["id"], s["id"]))
+    all_st = [(p["id"], s) for p in scope for s in (p.get("_embedded") or {}).get("statuses") or [] if isinstance(s, dict)]
+    if sid is not None:
+        pairs = [(pid, s["id"]) for pid, s in all_st if s.get("id") == sid]
+    else:
+        _, hit = match(value, all_st, lambda x: [x[1].get("name")])
+        pairs = [(pid, s["id"]) for pid, s in hit]
     if not pairs:
+        sug = suggestions(value, {s.get("name") for _, s in all_st})
         avail = "; ".join(f"{p['name']} (id {p['id']}): " + ", ".join(
             f"{s['name']}={s['id']}" for s in (p.get('_embedded') or {}).get('statuses') or []) for p in scope[:5])
-        raise AmoError(404, f"Этап «{value}» не найден. {avail}")
+        raise AmoError(404, f"Этап «{value}» не найден." + (f" Возможно: {', '.join(sug)}." if sug else "") + f" {avail}")
     return pairs
 
 
@@ -156,6 +217,9 @@ async def one_status(value: Any, pipeline: Any = None) -> tuple[int, int]:
     sid = pairs[0][1]
     if len({p for p, _ in pairs}) > 1 and sid not in (WON, LOST):
         raise AmoError(400, f"Этап «{value}» есть в нескольких воронках — укажите pipeline")
+    if len({s for _, s in pairs}) > 1:
+        names = {s.get("id"): s.get("name") for p in await pipelines() for s in (p.get("_embedded") or {}).get("statuses") or []}
+        raise AmoError(400, f"Этап «{value}» неоднозначен, уточните: " + ", ".join(f"{names.get(s)} (id {s})" for _, s in pairs[:10]))
     return pairs[0]
 
 
@@ -200,14 +264,27 @@ async def cf_to_api(entity: str, values: dict[str, Any] | None) -> list[dict] | 
             if f is None:
                 raise AmoError(404, f"Поле с ID {k} не найдено у {entity}")
         else:
-            nk = _norm(key)
-            cands = [d for d in defs if _norm(d.get("name") or "") == nk or _norm(d.get("code") or "") == nk]
-            if not cands:
-                raise AmoError(404, f"Поле «{key}» не найдено у {entity}. Поля: " +
-                               ", ".join(f"{d['name']} (id {d['id']}, {d['type']})" for d in defs[:60]))
-            f = cands[0]
+            f = find_field(defs, key, entity)
         out.append(_cf_value(f, val))
     return out
+
+
+def find_field(defs: list[dict], key: Any, entity: str = "") -> dict:
+    """Поле по ID, названию (в любом написании) или коду (PHONE, EMAIL…)."""
+    k = _as_int(key)
+    if k is not None:
+        for d in defs:
+            if d.get("id") == k:
+                return d
+        raise AmoError(404, f"Поле с ID {k} не найдено у {entity}")
+    how, hit = match(key, defs, lambda d: [d.get("name"), d.get("code")])
+    if len(hit) == 1:
+        return hit[0]
+    if hit:
+        raise AmoError(400, f"Поле «{key}» неоднозначно, уточните: " + ", ".join(f"{d.get('name')} (id {d.get('id')})" for d in hit[:10]))
+    sug = suggestions(key, [d.get("name") for d in defs])
+    raise AmoError(404, f"Поле «{key}» не найдено у {entity}." + (f" Возможно: {', '.join(sug)}." if sug else "") +
+                   " Поля: " + ", ".join(f"{d.get('name')} (id {d.get('id')}, {d.get('type')})" for d in defs[:60]))
 
 
 def _enum(f: dict, v: Any) -> dict:
@@ -215,13 +292,16 @@ def _enum(f: dict, v: Any) -> dict:
         return v
     i = _as_int(v)
     enums = f.get("enums") or []
-    if i is not None and any(e["id"] == i for e in enums):
+    if i is not None and any(e.get("id") == i for e in enums):
         return {"enum_id": i}
-    for e in enums:
-        if _norm(e.get("value") or "") == _norm(v):
-            return {"enum_id": e["id"]}
-    raise AmoError(400, f"Для поля «{f['name']}» нет варианта «{v}». Варианты: " +
-                   ", ".join(f"{e['value']} (id {e['id']})" for e in enums[:50]))
+    how, hit = match(v, enums, lambda e: [e.get("value")])
+    if len(hit) == 1:
+        return {"enum_id": hit[0]["id"]}
+    if hit:
+        raise AmoError(400, f"Для поля «{f.get('name')}» вариант «{v}» неоднозначен: " + ", ".join(f"{e.get('value')} (id {e.get('id')})" for e in hit[:10]))
+    sug = suggestions(v, [e.get("value") for e in enums])
+    raise AmoError(400, f"Для поля «{f.get('name')}» нет варианта «{v}»." + (f" Возможно: {', '.join(sug)}." if sug else "") +
+                   " Варианты: " + ", ".join(f"{e.get('value')} (id {e.get('id')})" for e in enums[:50]))
 
 
 def _cf_value(f: dict, val: Any) -> dict:
@@ -245,11 +325,25 @@ def _cf_value(f: dict, val: Any) -> dict:
     if t == "checkbox":
         b = vals[0]
         if isinstance(b, str):
-            b = _norm(b) in ("1", "true", "да", "yes", "on")
+            b = _norm(b) in ("1", "true", "да", "yes", "on", "+", "д", "истина", "вкл")
         return {**base, "values": [{"value": bool(b)}]}
     if t in ("numeric", "price", "monetary"):
-        return {**base, "values": [{"value": v if isinstance(v, (int, float)) else float(str(v).replace(" ", "").replace(",", "."))} for v in vals]}
+        return {**base, "values": [{"value": _number(f, v)} for v in vals]}
     return {**base, "values": [v if isinstance(v, dict) else {"value": v if t in ("legal_entity", "items", "linked_entity", "smart_address", "chained_list", "tracking_data", "file", "payer", "supplier") else str(v)} for v in vals]}
+
+
+def _number(f: dict, v: Any) -> float | int:
+    from .types import parse_money
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    s = str(v).strip()
+    try:
+        return float(s.replace("\u00a0", "").replace(" ", "").replace(",", "."))
+    except ValueError:
+        r = parse_money(s)
+        if isinstance(r, int):
+            return r
+    raise AmoError(400, f"Поле «{f.get('name')}» числовое, а передано «{v}»")
 
 
 def cf_from_api(cfv: list[dict] | None, skip_codes: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -271,9 +365,10 @@ def cf_from_api(cfv: list[dict] | None, skip_codes: tuple[str, ...] = ()) -> dic
 
 
 def cf_by_code(cfv: list[dict] | None, code: str) -> list[str]:
-    for f in cfv or []:
-        if f.get("field_code") == code:
-            return [str(v.get("value") if isinstance(v, dict) else v) for v in f.get("values") or []]
+    for f in cfv if isinstance(cfv, list) else []:
+        if isinstance(f, dict) and f.get("field_code") == code:
+            vals = [v.get("value") if isinstance(v, dict) else v for v in f.get("values") or []]
+            return [str(v) for v in vals if v not in (None, "")]
     return []
 
 
@@ -309,12 +404,18 @@ async def _safe(fn):
         return []
 
 
+def _emb(e: dict, key: str) -> list[dict]:
+    emb = e.get("_embedded") if isinstance(e, dict) else None
+    items = emb.get(key) if isinstance(emb, dict) else None
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
 def _tags(e: dict) -> list[str]:
-    return [t.get("name") for t in (e.get("_embedded") or {}).get("tags") or []]
+    return [t["name"] for t in _emb(e, "tags") if t.get("name")]
 
 
 def _ids(e: dict, key: str) -> list[int]:
-    return [x["id"] for x in (e.get("_embedded") or {}).get(key) or []]
+    return [x["id"] for x in _emb(e, key) if x.get("id") is not None]
 
 
 def lead(e: dict, c: Ctx) -> dict:
@@ -402,7 +503,8 @@ def task(e: dict, c: Ctx) -> dict:
         "complete_till": fmt(e.get("complete_till")), "is_completed": e.get("is_completed"),
         "created_at": fmt(e.get("created_at")),
     }
-    if not e.get("is_completed") and e.get("complete_till") and e["complete_till"] < _t.time():
+    ct = ts_num(e.get("complete_till"))
+    if not e.get("is_completed") and ct and ct < _t.time():
         r["overdue"] = True
     res = (e.get("result") or {}).get("text") if isinstance(e.get("result"), dict) else None
     if res:

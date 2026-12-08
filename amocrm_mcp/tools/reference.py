@@ -3,6 +3,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from .. import safety
@@ -27,7 +28,7 @@ async def get_account_info() -> str:
 
 
 @tool("reference", title="Пользователи")
-async def list_users(include_inactive: bool = False) -> str:
+async def list_users(include_inactive: Bool = False) -> str:
     """Сотрудники аккаунта: id, имя, email, активность, группа. Нужны для назначения ответственных."""
     us = await refs.users()
     items = []
@@ -114,8 +115,8 @@ async def _has_leads(params: dict) -> bool:
 
 @tool("admin", write=True, destructive=True, title="Управление воронками")
 async def manage_pipeline(action: Literal["create", "update", "delete"], pipeline: Optional[Any] = None,
-                          name: Optional[str] = None, sort: Optional[int] = None, is_main: Optional[bool] = None,
-                          is_unsorted_on: Optional[bool] = None, statuses: Optional[list[StatusIn]] = None,
+                          name: Optional[str] = None, sort: Optional[int] = None, is_main: Optional[Bool] = None,
+                          is_unsorted_on: Optional[Bool] = None, statuses: Optional[ListOf[StatusIn]] = None,
                           confirm_token: Optional[str] = None) -> str:
     """Создать, переименовать/изменить или удалить воронку. pipeline — ID или название (для update/delete).
     При create можно сразу передать statuses. Удаление: только пустой воронки, только если разрешено
@@ -139,6 +140,7 @@ async def manage_pipeline(action: Literal["create", "update", "delete"], pipelin
     if not pid:
         raise AmoError(400, "Укажите pipeline")
     before = await _pipeline(pid)
+    refs.require_exact("Воронка", pipeline, before.get("name"))
     if action == "update":
         body = {k: v for k, v in {"name": name, "sort": sort, "is_main": is_main,
                                   "is_unsorted_on": is_unsorted_on}.items() if v is not None}
@@ -185,6 +187,8 @@ async def manage_status(action: Literal["create", "update", "delete"], pipeline:
     _, sid = await refs.one_status(status, pid)
     pl = await _pipeline(pid)
     st = next((x for x in (pl.get("_embedded") or {}).get("statuses") or [] if x["id"] == sid), {})
+    if str(status).strip().lower() not in ("won", "lost"):
+        refs.require_exact("Этап", status, st.get("name"))
     if action == "update":
         body = {k: v for k, v in {"name": name, "sort": sort, "color": color}.items() if v is not None}
         if not body:
@@ -217,8 +221,8 @@ class EnumIn(BaseModel):
 async def manage_custom_field(action: Literal["create", "update", "delete"], entity_type: Entity = "leads",
                               field: Optional[Any] = None, name: Optional[str] = None,
                               type: Optional[str] = Field(None, description="text, numeric, checkbox, select, multiselect, date, date_time, url, textarea, radiobutton, birthday, price, streetaddress, monetary"),
-                              enums: Optional[list[EnumIn]] = None, remove_missing_enums: bool = False,
-                              sort: Optional[int] = None, is_api_only: Optional[bool] = None,
+                              enums: Optional[ListOf[EnumIn]] = None, remove_missing_enums: Bool = False,
+                              sort: Optional[int] = None, is_api_only: Optional[Bool] = None,
                               group_id: Optional[str] = None, confirm_token: Optional[str] = None) -> str:
     """Создать, изменить или удалить пользовательское поле. field — ID или название (для update/delete).
     Для списков передайте enums: новые варианты ДОБАВЛЯЮТСЯ, существующие сохраняются
@@ -251,6 +255,7 @@ async def manage_custom_field(action: Literal["create", "update", "delete"], ent
             raise AmoError(404, f"Поле {field} не найдено")
     else:
         f = refs._pick("Поле", field, defs, ["name", "code"])
+        refs.require_exact("Поле", field, f.get("name"), f.get("code"))
     fid = f["id"]
     if f.get("code") in ("PHONE", "EMAIL", "WEB", "ADDRESS", "POSITION", "IM") or f.get("is_predefined"):
         if action == "delete" or name:
@@ -318,7 +323,7 @@ async def manage_custom_field(action: Literal["create", "update", "delete"], ent
 
 
 @tool("admin", write=True, title="Создать теги")
-async def create_tags(names: list[str], entity_type: Entity = "leads", color: Optional[str] = None) -> str:
+async def create_tags(names: ListOf[str], entity_type: Entity = "leads", color: Optional[str] = None) -> str:
     """Создать теги для сущности (обычно не требуется — теги создаются автоматически при назначении)."""
     safety.ensure_audit_writable()
     body = [{"name": n, **({"color": color} if color else {})} for n in names]

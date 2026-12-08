@@ -60,7 +60,22 @@ async def call(name, args=None, headers=None):
             await s.initialize()
             res = await s.call_tool(name, args or {})
             text = res.content[0].text if res.content else ""
-            return res.isError, (json.loads(text) if not res.isError else text)
+            if res.isError:
+                return True, text
+            d = json.loads(text)
+            if isinstance(d, dict) and "error_kind" in d:  # мягкая ошибка: ok=false, не сбой протокола
+                return True, d["error"]
+            return False, d
+
+
+async def call_raw(name, args=None, list_first=True):
+    """Как платформа: сначала tools/list, потом вызов. Возвращает CallToolResult целиком."""
+    async with streamablehttp_client(URL + "/mcp", headers={"Authorization": "Bearer secret-mcp"}) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            if list_first:
+                await s.list_tools()
+            return await s.call_tool(name, args or {})
 
 
 def test_auth_required():
@@ -546,7 +561,7 @@ async def test_unexpected_error_is_readable(monkeypatch):
         raise KeyError("pipelines")
     monkeypatch.setattr(refs, "pipeline_id", broken)
     err, txt = await call("search_leads", {"pipeline": ["Продажи"]})
-    assert err and "Внутренняя ошибка коннектора в search_leads" in txt and "KeyError" in txt
+    assert err and "Внутренняя ошибка коннектора" in txt and "KeyError" in txt
 
 
 # ============================================================ дни рождения / поиск только по воронке
@@ -612,3 +627,215 @@ def test_birthday_parsing():
     assert _parse_birthday(253402300800) is None  # невозможная дата
     assert _next_occurrence(29, 2, date(2027, 2, 1)) == date(2027, 2, 28)
     assert _next_occurrence(1, 1, date(2026, 12, 20)) == date(2027, 1, 1)
+
+
+# ============================================================ ввод в разных написаниях: смысл, а не только «без ошибки»
+
+@pytest.mark.asyncio
+async def test_names_in_any_spelling():
+    base = (await ok("search_leads", {"pipeline": ["Продажи"], "limit": 250}))["count"]
+    for v in ["Продажи", "продажи ", "«Продажи»", "Прадажи", "ПРОДАЖ", ["Продажи"]]:
+        d = await ok("search_leads", {"pipeline": v, "limit": 250})
+        assert d["count"] == base and all(x["pipeline"] == "Продажи" for x in d["items"]), v
+    for v in ["Пaртнёры", "партнеры"]:  # латинская «a», е вместо ё
+        d = await ok("search_leads", {"pipeline": v, "limit": 5})
+        assert all(x["pipeline"] == "Партнёры" for x in d["items"]), v
+    d = await ok("search_leads", {"status": "переговоры", "fetch_all": True})
+    assert d["count"] > 0 and all(x["status"] == "Переговоры" for x in d["items"])
+    d = await ok("search_leads", {"responsible": "петров", "limit": 5})
+    assert all(x["responsible"] == "Иван Петров" for x in d["items"])
+    err, txt = await call("search_leads", {"pipeline": "Склад"})
+    assert err and "не найден" in txt and "Доступно" in txt
+
+
+@pytest.mark.asyncio
+async def test_status_present_in_one_of_pipelines():
+    d = await ok("search_leads", {"pipeline": ["Продажи", "Партнёры"], "status": "Первичный контакт", "fetch_all": True})
+    assert d["count"] > 0 and all(x["status"] == "Первичный контакт" for x in d["items"])
+
+
+@pytest.mark.asyncio
+async def test_scalars_strings_money_dates():
+    d = await ok("search_leads", {"ids": "1, 2, 3"})
+    assert sorted(x["id"] for x in d["items"]) == [1, 2, 3]
+    d = await ok("search_leads", {"price_from": "600 000 ₽", "fetch_all": True})
+    assert d["count"] > 0 and all(x["price"] >= 600000 for x in d["items"])
+    await ok("update_leads", {"leads": {"id": 5, "price": "150 000 ₽"}})
+    assert MOCK.leads[5]["price"] == 150000
+    await ok("update_leads", {"leads": [{"id": 5, "price": "1,5 млн"}]})
+    assert MOCK.leads[5]["price"] == 1500000
+    d = await ok("search_leads", {"created_from": "1 января 2026", "created_to": "31.12.26", "limit": 5})
+    assert d["count"] > 0
+    d = await ok("create_tasks", {"tasks": {"text": "Позвонить клиенту", "entity_type": "leads", "entity_id": 1,
+                                            "complete_till": "завтра 15:00", "responsible": "мария"}})
+    assert d["created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_custom_field_filters_tolerant():
+    a = await ok("search_leads", {"custom_field_equals": {"Источник": "Сайт"}, "fetch_all": True, "max_items": 2000})
+    b = await ok("search_leads", {"custom_field_equals": {"источник": "сайт "}, "fetch_all": True, "max_items": 2000})
+    c = await ok("search_leads", {"custom_field_equals": {"Источн": ["САЙТ"]}, "fetch_all": True, "max_items": 2000})
+    assert a["count"] == b["count"] == c["count"] > 0
+    d = await ok("search_leads", {"custom_field_contains": {"Источник": "зво"}, "fetch_all": True, "max_items": 2000})
+    assert d["count"] > 0 and all(x["custom_fields"]["Источник"] == "Звонок" for x in d["items"])
+    e = await ok("search_leads", {"custom_field_empty": "Комментарий", "limit": 5})
+    assert e["count"] == 5
+    err, txt = await call("search_leads", {"custom_field_equals": {"Несуществующее": "x"}})
+    assert err and "не найдено" in txt
+
+
+@pytest.mark.asyncio
+async def test_raw_api_path_fixed():
+    d = await ok("amocrm_api_request", {"path": "/api/v4/pipelines"})
+    assert d["ok"] and d["data"]["_embedded"]["pipelines"]
+    d = await ok("amocrm_api_request", {"path": "leads/pipelines"})
+    assert d["ok"]
+
+
+@pytest.mark.asyncio
+async def test_all_read_tools_survive_corrupted_data():
+    import copy
+    snap = {k: copy.deepcopy(getattr(MOCK, k)) for k in ("leads", "contacts", "tasks", "notes", "companies")}
+    weird = [None, [], "строка", [None, 5, "x"], [{"field_id": 1}], [{"field_id": 2, "field_name": None, "values": None}],
+             [{"field_id": 3, "field_name": "Д.Р.", "field_type": "birthday", "values": [{"value": "abc"}, None, 5]}],
+             [{"field_id": 4, "field_name": "Сумма", "field_type": "numeric", "values": [{"value": "1 000,5"}]}],
+             [{"field_id": 6, "field_name": "Дата", "field_type": "date", "values": [{"value": "2026-12-05T00:00:00+03:00"}]}]]
+    try:
+        for i, L in list(MOCK.leads.items())[:60]:
+            L["custom_fields_values"] = weird[i % len(weird)]
+            if i % 7 == 0: L["_embedded"] = None
+            if i % 11 == 0: L["name"] = None
+            if i % 13 == 0: L["price"] = None
+            if i % 17 == 0: L["_embedded"] = {"tags": [None, {"name": None}, {"id": 5}], "contacts": [{"is_main": True}, None]}
+            if i % 19 == 0: L["status_id"] = 999999; L["pipeline_id"] = 888
+            if i % 29 == 0: L["closed_at"] = 10**13; L["closest_task_at"] = -10**12
+        MOCK.contacts[3] = {"id": 3, "name": "Тест\x00\x0b", "custom_fields_values": "bad", "_embedded": {"leads": [None, {"x": 1}]}}
+        MOCK.tasks[2] = {"id": 2, "text": None, "complete_till": "завтра", "is_completed": None, "result": "строка", "entity_type": None}
+        MOCK.notes[701] = {"id": 701, "entity_id": None, "note_type": "call_in", "params": None}
+        calls = [("search_leads", {}), ("search_leads", {"fetch_all": True, "max_items": 2000}),
+                 ("search_leads", {"export_format": "xlsx"}), ("search_leads", {"tags": "vip", "fetch_all": True}),
+                 ("search_leads", {"custom_field_equals": {"Источник": "Сайт"}, "fetch_all": True}),
+                 ("get_lead", {"lead_id": 1, "with_notes": True, "with_tasks": True}), ("get_lead", {"lead_id": 17}),
+                 ("search_contacts", {"fetch_all": True}), ("search_contacts", {"export_format": "xlsx"}),
+                 ("get_contact", {"contact_id": 3}), ("search_tasks", {"state": "overdue"}), ("tasks_report", {}),
+                 ("leads_report", {"group_by": ["status", "month", "tag", "responsible", "loss_reason"]}),
+                 ("upcoming_birthdays", {"pipeline": "Продажи", "days": 366}), ("get_notes", {"entity_type": "leads"})]
+        for name, args in calls:
+            err, d = await call(name, args)
+            assert not err, (name, args, d)
+    finally:
+        for k, v in snap.items():
+            setattr(MOCK, k, v)
+
+
+def test_date_parsing_variants():
+    from amocrm_mcp.timeutil import fmt, parse_dmy, to_ts
+    assert fmt(to_ts("1 декабря 2025")).startswith("2025-12-01")
+    assert fmt(to_ts("31.12.26")).startswith("2026-12-31")
+    assert fmt(to_ts("05/12/2026")).startswith("2026-12-05")
+    assert fmt(to_ts("December 5, 2026")).startswith("2026-12-05")
+    assert to_ts("завтра 15:00") > to_ts("завтра")
+    assert to_ts("через 3 дня") > to_ts("завтра")
+    assert parse_dmy("5 декабря 1990 г.") == (5, 12, 1990) and parse_dmy("31.02.2000") is None
+    with pytest.raises(ValueError):
+        to_ts("когда-нибудь")
+
+
+def test_money_and_lists():
+    from amocrm_mcp.types import as_list, parse_money
+    assert parse_money("150 000 ₽") == 150000 and parse_money("1 500,50") == 1501 and parse_money("1,5 млн") == 1500000
+    assert parse_money("2.5к") == 2500 and parse_money(1999.6) == 2000 and parse_money("1.500.000") == 1500000
+    assert as_list("a") == ["a"] and as_list("1, 2;3") == ["1", "2", "3"] and as_list('["x","y"]') == ["x", "y"]
+    assert as_list({"id": 1}) == [{"id": 1}] and as_list(None) is None
+
+
+def test_phone_query_normalized():
+    from amocrm_mcp.tools.contacts import phone_query
+    assert phone_query("+7 (999) 000-11-22") == phone_query("8 999 000 11 22") == "9990001122"
+    assert phone_query("Иванов") is None and phone_query("ivan@mail.ru") is None
+
+
+@pytest.mark.asyncio
+async def test_admin_requires_exact_names():
+    from amocrm_mcp.config import cfg
+    cfg.allow_destructive = True
+    n_del = len(MOCK.deleted)
+    try:
+        for args in [{"action": "delete", "pipeline": "Партн"}, {"action": "update", "pipeline": "Прадажи", "name": "X"}]:
+            err, txt = await call("manage_pipeline", args)
+            assert err and "точное название" in txt, txt
+        err, txt = await call("manage_custom_field", {"action": "delete", "entity_type": "leads", "field": "Источн"})
+        assert err and "точное название" in txt
+        err, txt = await call("manage_status", {"action": "delete", "pipeline": "Продажи", "status": "Перег"})
+        assert err and "точное название" in txt
+        assert len(MOCK.deleted) == n_del
+    finally:
+        cfg.allow_destructive = False
+
+
+
+# ============================================================ стабильность для платформы (регрессия прошлых сбоев)
+
+@pytest.mark.asyncio
+async def test_errors_are_soft_not_protocol_failures():
+    """Ошибки «не найдено», неверные аргументы, сбой amoCRM — обычный ответ ok=false, а не isError:
+    раньше серия таких ошибок заставляла GigaCowork снимать инструменты («Unknown tool») и отвечать 503."""
+    cases = [("search_leads", {"pipeline": "Склад"}), ("get_lead", {"lead_id": 99999999}),
+             ("search_leads", {"limit": "много"}), ("search_leads", {"created_from": "когда-нибудь"}),
+             ("update_leads", {"leads": [{"id": 1, "status": "Нет такого"}]})]
+    for name, args in cases:
+        r = await call_raw(name, args)
+        assert not r.isError, (name, r.content[0].text)
+        d = json.loads(r.content[0].text)
+        assert d["ok"] is False and d["error"] and d["error_kind"] and d["hint"], d
+    MOCK.fail[("GET", "/leads")] = "502"
+    try:
+        r = await call_raw("search_leads", {"limit": 1})
+        d = json.loads(r.content[0].text)
+        assert not r.isError and d["ok"] is False and d["error_kind"] == "amocrm_unavailable"
+    finally:
+        MOCK.fail.clear()
+
+
+@pytest.mark.asyncio
+async def test_tool_names_any_spelling():
+    for name in ["search-leads", "Search_Leads", "amocrm__search_leads", "mcp-amocrm-search-leads", "amocrm.search-leads"]:
+        r = await call_raw(name, {"limit": 2})
+        assert not r.isError, (name, r.content[0].text)
+        d = json.loads(r.content[0].text)
+        assert d.get("count") == 2, (name, d)
+    r = await call_raw("bulk-update-leads", {"changes": {}})  # не должен «съехать» на update_leads
+    d = json.loads(r.content[0].text)
+    assert d["ok"] is False and "changes" in d["error"]
+    r = await call_raw("nonexistent-tool", {})
+    d = json.loads(r.content[0].text)
+    assert not r.isError and d["ok"] is False and "search_leads" in d["error"]
+
+
+@pytest.mark.asyncio
+async def test_after_list_tools_tolerant_args_still_work():
+    """Платформа всегда сначала запрашивает список инструментов — терпимый ввод должен работать и после этого."""
+    r = await call_raw("search_leads", {"pipeline": "продажи", "status": "переговоры", "ids": None, "limit": "5"})
+    d = json.loads(r.content[0].text)
+    assert not r.isError and d["count"] == 5, d
+
+
+@pytest.mark.asyncio
+async def test_series_of_calls_stays_healthy():
+    """30 вызовов подряд вперемешку с ошибками: ни одного isError, сервер отвечает на /health."""
+    for i in range(30):
+        args = {"limit": 1} if i % 3 else {"pipeline": "Нет такой"}
+        r = await call_raw("search_leads", args, list_first=(i % 5 == 0))
+        assert not r.isError
+    assert httpx.get(URL + "/health").json()["ok"]
+
+
+def test_big_response_is_valid_json():
+    from amocrm_mcp.core import MAX_CHARS, out
+    s = out({"data": "x" * (MAX_CHARS + 1000)})
+    d = json.loads(s)
+    assert d["truncated"] and len(s) <= MAX_CHARS + 500
+    s = out({"items": [{"t": "y" * 1000} for _ in range(500)]})
+    d = json.loads(s)
+    assert d["truncated"] and d["returned"] < 500

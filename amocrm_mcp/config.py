@@ -58,6 +58,13 @@ class Config:
 
     # HTTP
     json_response: bool = field(default_factory=lambda: _bool("MCP_JSON_RESPONSE"))
+    # Без сессий (по умолчанию) — каждый запрос самостоятелен, переживает перезапуски и балансировку.
+    # MCP_STATELESS=0 включает сессии (Mcp-Session-Id) — только если платформа их требует.
+    stateless: bool = field(default_factory=lambda: os.environ.get("MCP_STATELESS", "1").strip().lower() not in ("0", "false", "no", "off"))
+    # Ошибки инструментов возвращаются обычным ответом {"ok": false, "error": ...}, а не ошибкой протокола:
+    # иначе платформа считает их сбоями сервера, помечает его нестабильным и снимает инструменты.
+    soft_errors: bool = field(default_factory=lambda: os.environ.get("MCP_SOFT_ERRORS", "1").strip().lower() not in ("0", "false", "no", "off"))
+    max_response_chars: int = field(default_factory=lambda: _int("MCP_MAX_RESPONSE_CHARS", 120_000))
     transport: str = field(default_factory=lambda: os.environ.get("MCP_TRANSPORT", "streamable-http"))
     host: str = field(default_factory=lambda: os.environ.get("MCP_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: _int("MCP_PORT", 8000))

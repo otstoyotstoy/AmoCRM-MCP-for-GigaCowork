@@ -5,6 +5,7 @@ from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from .. import safety
@@ -20,9 +21,9 @@ EntityT = Literal["leads", "contacts", "companies", "customers"]
 
 @tool("notes", title="Примечания")
 async def get_notes(entity_type: EntityT, entity_id: Optional[int] = None,
-                    note_types: Optional[list[str]] = Field(None, description="common, call_in, call_out, service_message, sms_in, sms_out, attachment …"),
+                    note_types: Optional[ListOf[str]] = Field(None, description="common, call_in, call_out, service_message, sms_in, sms_out, attachment …"),
                     updated_from: Ref = None, updated_to: Ref = None,
-                    page: int = 1, limit: int = 50, fetch_all: bool = False, max_items: int = 500) -> str:
+                    page: int = 1, limit: int = 50, fetch_all: Bool = False, max_items: int = 500) -> str:
     """Примечания (комментарии, звонки, системные) одной сущности или всех сущностей типа за период."""
     p: dict[str, Any] = {"order[updated_at]": "desc"}
     if note_types:
@@ -43,7 +44,7 @@ class NoteIn(BaseModel):
 
 
 @tool("notes", write=True, title="Добавить примечания")
-async def add_notes(notes: list[NoteIn]) -> str:
+async def add_notes(notes: ListOf[NoteIn]) -> str:
     """Добавить примечания к сделкам/контактам/компаниям (по одному или пачкой)."""
     groups: dict[str, list] = defaultdict(list)
     for n in notes:
@@ -93,12 +94,12 @@ async def update_note(entity_type: EntityT, note_id: int, text: str) -> str:
 class LinkIn(BaseModel):
     to_entity_type: Literal["leads", "contacts", "companies", "customers", "catalog_elements"]
     to_entity_id: int
-    is_main: Optional[bool] = Field(None, description="Основной контакт сделки/компании")
+    is_main: Optional[Bool] = Field(None, description="Основной контакт сделки/компании")
     catalog_id: Optional[int] = Field(None, description="Для catalog_elements — ID списка/каталога")
     quantity: Optional[float] = Field(None, description="Для товаров — количество")
 
 
-def _link_body(links: list[LinkIn]) -> list[dict]:
+def _link_body(links: ListOf[LinkIn]) -> list[dict]:
     res = []
     for l in links:
         md = {k: v for k, v in {"main_contact": l.is_main, "catalog_id": l.catalog_id, "quantity": l.quantity}.items() if v is not None}
@@ -119,7 +120,7 @@ async def get_links(entity_type: EntityT, entity_id: int,
 
 
 @tool("links", write=True, title="Связать сущности")
-async def link_entities(entity_type: EntityT, entity_id: int, links: list[LinkIn]) -> str:
+async def link_entities(entity_type: EntityT, entity_id: int, links: ListOf[LinkIn]) -> str:
     """Привязать к сделке/контакту/компании другие сущности: контакт к сделке, компанию к контакту, товар к сделке."""
     safety.ensure_audit_writable()
     body = _link_body(links)
@@ -129,7 +130,7 @@ async def link_entities(entity_type: EntityT, entity_id: int, links: list[LinkIn
 
 
 @tool("links", write=True, destructive=True, title="Отвязать сущности")
-async def unlink_entities(entity_type: EntityT, entity_id: int, links: list[LinkIn]) -> str:
+async def unlink_entities(entity_type: EntityT, entity_id: int, links: ListOf[LinkIn]) -> str:
     """Отвязать сущности (например, убрать контакт из сделки). Сами записи не удаляются."""
     safety.ensure_audit_writable()
     current = await amo.get(f"/{entity_type}/{entity_id}/links")
@@ -157,11 +158,11 @@ _EV_ENTITY = {"leads": "lead", "contacts": "contact", "companies": "company", "c
 
 @tool("events", title="История событий")
 async def get_events(entity_type: Optional[Literal["leads", "contacts", "companies", "customers", "tasks"]] = None,
-                     entity_ids: Optional[list[int]] = None,
-                     types: Optional[list[str]] = Field(None, description="lead_added, lead_status_changed, entity_responsible_changed, entity_tag_added, incoming_call, outgoing_call, incoming_chat_message, outgoing_chat_message, task_completed, custom_field_<ID>_value_changed …"),
-                     created_by: Optional[list[Union[int, str]]] = None,
+                     entity_ids: Optional[ListOf[int]] = None,
+                     types: Optional[ListOf[str]] = Field(None, description="lead_added, lead_status_changed, entity_responsible_changed, entity_tag_added, incoming_call, outgoing_call, incoming_chat_message, outgoing_chat_message, task_completed, custom_field_<ID>_value_changed …"),
+                     created_by: Optional[ListOf[Union[int, str]]] = None,
                      created_from: Ref = None, created_to: Ref = None,
-                     page: int = 1, limit: int = 100, fetch_all: bool = False, max_items: int = 500) -> str:
+                     page: int = 1, limit: int = 100, fetch_all: Bool = False, max_items: int = 500) -> str:
     """Журнал событий: смены этапов, ответственных, полей, звонки, сообщения, теги — кто и когда.
     Полезно для анализа движения сделок и активности менеджеров."""
     p: dict[str, Any] = {}
@@ -215,7 +216,7 @@ class CallIn(BaseModel):
 
 
 @tool("calls", write=True, title="Добавить звонки")
-async def add_calls(calls: list[CallIn]) -> str:
+async def add_calls(calls: ListOf[CallIn]) -> str:
     """Записать звонки в amoCRM: система сама найдёт контакт по номеру и прикрепит звонок к нему/его сделке."""
     body = []
     for x in calls:

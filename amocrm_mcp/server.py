@@ -11,10 +11,11 @@ from starlette.responses import FileResponse, JSONResponse
 
 from . import exports
 from .config import cfg
-from .core import REGISTERED, compact_schemas, mcp
+from .core import REGISTERED, compact_schemas, install_tool_aliases, mcp
 from .tools import activity, birthdays, contacts, extra, journal, leads, reference, reports, tasks  # noqa: F401  (регистрация)
 
 compact_schemas()
+install_tool_aliases()
 
 log = logging.getLogger("amocrm_mcp")
 OPEN_PATHS = ("/health",)
@@ -109,7 +110,7 @@ class AuthMiddleware:
             # OAuth не используется. Явный 404 (без 401 и WWW-Authenticate) — иначе MCP-клиенты
             # (Context Forge / GigaCowork) запускают поиск OAuth и «ротацию токена» и считают сервер нестабильным.
             return await _json(send, 404, {"error": "not_found", "message": "OAuth не используется: авторизация по ключу"})
-        if path.rstrip("/") == "/mcp" and method == "GET":
+        if path.rstrip("/") == "/mcp" and method == "GET" and cfg.stateless:
             # Stateless-режим не отправляет серверных уведомлений: держать пустой SSE-поток незачем —
             # прокси рвёт его по таймауту, а клиент пишет об обрывах. 405 разрешён спецификацией MCP.
             return await _json(send, 405, {"jsonrpc": "2.0", "id": None, "error": {

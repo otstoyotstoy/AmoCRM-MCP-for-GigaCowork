@@ -11,14 +11,15 @@ from typing import Any, Optional, Union
 
 from pydantic import Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from ..config import cfg
 from ..core import out, tool
-from ..timeutil import _from_ts, now, tz
+from ..timeutil import _from_ts, now, parse_dmy, tz
 from .leads import LeadFilter, lead_params
 
-_BDAY_NAME = re.compile(r"рожд|birth|\bдр\b", re.I)
+_BDAY_NAME = re.compile(r"рожд|birth|^др$|^drozhd|^dob$|dateofbirth", re.I)
 
 
 def _parse_birthday(v: Any) -> tuple[int, int, Optional[int]] | None:
@@ -30,21 +31,10 @@ def _parse_birthday(v: Any) -> tuple[int, int, Optional[int]] | None:
     if isinstance(v, (int, float)) or (isinstance(v, str) and re.fullmatch(r"-?\d{6,}", v.strip())):
         d = _from_ts(v)
         return (d.day, d.month, d.year) if d else None
-    s = str(v).strip()
-    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
-    if m:
-        y, mo, d = int(m[1]), int(m[2]), int(m[3])
-    else:
-        m = re.match(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", s)
-        if not m:
-            return None
-        d, mo = int(m[1]), int(m[2])
-        y = int(m[3]) if m[3] else None
-        if y is not None and y < 100:
-            y += 1900 if y > (now().year % 100) else 2000
-    if not (1 <= mo <= 12 and 1 <= d <= 31):
-        return None
-    return d, mo, y
+    r = parse_dmy(v)
+    if r and r[2] is not None and r[2] > now().year:  # «05.12.30» — это 1930, а не 2030
+        r = (r[0], r[1], r[2] - 100)
+    return r
 
 
 def _next_occurrence(d: int, mo: int, today: date) -> date:
@@ -65,16 +55,18 @@ def _find_field(cfv: list, wanted: Optional[str]) -> tuple[Optional[str], Any]:
         vals = f.get("values") or []
         return (vals[0].get("value") if isinstance(vals[0], dict) else vals[0]) if vals else None
     if wanted:
-        w = refs._norm(wanted)
-        for f in cfv:
-            if refs._norm(f.get("field_name") or "") == w or str(f.get("field_id")) == str(wanted).strip():
-                return f.get("field_name"), val(f)
-        return None, None
+        by_id = [f for f in cfv if str(f.get("field_id")) == str(wanted).strip()]
+        if by_id:
+            return by_id[0].get("field_name"), val(by_id[0])
+        _, hit = refs.match(wanted, cfv, lambda f: [f.get("field_name")])
+        return (hit[0].get("field_name"), val(hit[0])) if len(hit) == 1 else (None, None)
     for f in cfv:
-        if f.get("field_type") == "birthday":
+        if f.get("field_type") == "birthday" and val(f) not in (None, ""):
             return f.get("field_name"), val(f)
     for f in cfv:
-        if _BDAY_NAME.search(f.get("field_name") or "") and f.get("field_type") in (None, "date", "birthday", "text", "date_time"):
+        nm = f.get("field_name") or ""
+        if (_BDAY_NAME.search(refs._skel(nm)) or _BDAY_NAME.search(re.sub(r"[\W_]+", "", refs._norm(nm)))) and f.get("field_type") in (
+                None, "date", "birthday", "text", "date_time", "textarea") and val(f) not in (None, ""):
             return f.get("field_name"), val(f)
     return None, None
 
@@ -82,14 +74,14 @@ def _find_field(cfv: list, wanted: Optional[str]) -> tuple[Optional[str], Any]:
 @tool("reports", title="Дни рождения в воронке")
 async def upcoming_birthdays(
     pipeline: Union[int, str] = Field(..., description="Воронка (ID или название), например «Структура компании»"),
-    status: Optional[list[Union[int, str]]] = Field(None, description="Этапы (ID или названия), например [\"АКТИВНЫЕ\"]. Не задано — все этапы воронки"),
+    status: Optional[ListOf[Union[int, str]]] = Field(None, description="Этапы (ID или названия), например [\"АКТИВНЫЕ\"]. Не задано — все этапы воронки"),
     days: int = Field(30, ge=0, le=366, description="Окно: дни рождения от from_date до from_date + days включительно"),
     from_date: Optional[str] = Field(None, description="Начало окна (ДД.ММ.ГГГГ или ГГГГ-ММ-ДД). По умолчанию — сегодня"),
-    exactly_in_days: Optional[list[int]] = Field(None, description="Только те, у кого ДР ровно через указанное число дней, например [3] — для напоминания за 3 дня"),
+    exactly_in_days: Optional[ListOf[int]] = Field(None, description="Только те, у кого ДР ровно через указанное число дней, например [3] — для напоминания за 3 дня"),
     birthday_field: Optional[str] = Field(None, description="Название или ID поля с датой рождения. Не задано — найдётся автоматически (тип «День рождения» или «рожд» в названии)"),
     source: str = Field("auto", pattern="^(auto|contact|lead)$", description="Где искать дату: auto — в сделке, а если нет — в её контактах; contact — только в контактах; lead — только в сделке"),
-    responsible: Optional[list[Union[int, str]]] = Field(None, description="Ответственные за сделки (ID, имя или email)"),
-    show_missing: bool = Field(True, description="Вернуть список карточек без даты рождения (до 100), чтобы их можно было заполнить"),
+    responsible: Optional[ListOf[Union[int, str]]] = Field(None, description="Ответственные за сделки (ID, имя или email)"),
+    show_missing: Bool = Field(True, description="Вернуть список карточек без даты рождения (до 100), чтобы их можно было заполнить"),
 ) -> str:
     """Кто из людей в воронке/на этапе празднует день рождения в ближайшие days дней (или ровно через N дней).
     Сам собирает сделки, связанные контакты и дату рождения, считает ближайшую дату, сколько дней осталось
@@ -97,10 +89,11 @@ async def upcoming_birthdays(
     чтобы сразу понять, кого уведомлять. Пример: pipeline="Структура компании", status=["АКТИВНЫЕ"], days=30."""
     tzi = tz()
     if from_date:
-        d0 = _parse_birthday(from_date)
-        if not d0 or not d0[2]:
-            raise AmoError(400, f"Не понял дату from_date «{from_date}». Формат: ДД.ММ.ГГГГ")
-        today = date(d0[2], d0[1], d0[0])
+        from ..timeutil import to_ts
+        try:
+            today = _from_ts(to_ts(from_date)).date()
+        except Exception:  # noqa: BLE001
+            raise AmoError(400, f"Не понял дату from_date «{from_date}». Например: 01.12.2026, завтра")
     else:
         today = now().date()
     end = today + timedelta(days=days)
@@ -112,7 +105,7 @@ async def upcoming_birthdays(
     c = await refs.ctx(need_leads=True)
 
     # контакты сделок — пачками по 100 ID
-    contact_ids: list[int] = []
+    contact_ids: ListOf[int] = []
     for L in leads:
         for x in ((L.get("_embedded") or {}).get("contacts") or []):
             if isinstance(x, dict) and x.get("id") and x["id"] not in contact_ids:

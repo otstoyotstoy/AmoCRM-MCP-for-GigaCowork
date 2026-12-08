@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional, Union
 
 from pydantic import Field
 
+from ..types import Bool, ListOf, Money  # noqa: F401  (терпимые к вводу типы)
 from .. import refs
 from ..client import AmoError, amo
 from ..config import cfg
@@ -19,7 +20,7 @@ GroupKey = Literal["pipeline", "status", "responsible", "month", "week", "day", 
 
 @tool("reports", title="Отчёт по сделкам")
 async def leads_report(filter: Optional[LeadFilter] = None,
-                       group_by: list[GroupKey] = ["status"],
+                       group_by: ListOf[GroupKey] = ["status"],
                        date_field: Literal["created_at", "closed_at", "updated_at"] = "created_at",
                        max_items: int = 50000) -> str:
     """Сводка по сделкам, подходящим под фильтр: количество, сумма и средний бюджет в разрезе
@@ -51,8 +52,7 @@ async def leads_report(filter: Optional[LeadFilter] = None,
                 parts.append([d.strftime("%Y-%m") if g == "month" else
                               f"{d.isocalendar().year}-W{d.isocalendar().week:02d}" if g == "week" else d.strftime("%Y-%m-%d")])
             elif g == "tag":
-                tg = [t.get("name") for t in (e.get("_embedded") or {}).get("tags") or []]
-                parts.append(tg or ["без тега"])
+                parts.append(refs._tags(e) or ["без тега"])
             elif g == "loss_reason":
                 parts.append([c.loss.get(e.get("loss_reason_id"), "—") if e.get("loss_reason_id") else "—"])
         res = [()]
@@ -63,7 +63,7 @@ async def leads_report(filter: Optional[LeadFilter] = None,
     agg: dict[tuple, dict] = defaultdict(lambda: {"count": 0, "sum": 0, "won": 0, "lost": 0})
     tot = {"count": 0, "sum": 0, "won": 0, "won_sum": 0, "lost": 0}
     for e in items:
-        price = e.get("price") or 0
+        price = e.get("price") if isinstance(e.get("price"), (int, float)) else 0
         won, lost = e.get("status_id") == refs.WON, e.get("status_id") == refs.LOST
         tot["count"] += 1
         tot["sum"] += price
@@ -94,7 +94,7 @@ async def leads_report(filter: Optional[LeadFilter] = None,
 
 
 @tool("reports", title="Отчёт по задачам")
-async def tasks_report(responsible: Optional[list[Union[int, str]]] = None,
+async def tasks_report(responsible: Optional[ListOf[Union[int, str]]] = None,
                        completed_from: Optional[Union[int, str]] = Field(None, description="Начало периода для подсчёта выполненных (по дате изменения)"),
                        completed_to: Optional[Union[int, str]] = None) -> str:
     """Дисциплина по задачам в разрезе ответственных: открытые, просроченные, на сегодня,
@@ -111,7 +111,8 @@ async def tasks_report(responsible: Optional[list[Union[int, str]]] = None,
     for t in open_tasks:
         r = rows[c.user(t.get("responsible_user_id"))]
         r["open"] += 1
-        ct = t.get("complete_till") or 0
+        from ..timeutil import ts_num
+        ct = ts_num(t.get("complete_till")) or 0
         if ct < now:
             r["overdue"] += 1
         elif ct <= end_today:
@@ -133,20 +134,46 @@ async def tasks_report(responsible: Optional[list[Union[int, str]]] = None,
 
 # ------------------------------------------------------------------ универсальный запрос
 
+# Частые неверные пути → правильные (модели часто пишут /pipelines вместо /leads/pipelines)
+_PATH_FIX = {
+    "pipelines": "leads/pipelines", "statuses": "leads/pipelines", "loss_reasons": "leads/loss_reasons",
+    "unsorted": "leads/unsorted", "lead/pipelines": "leads/pipelines", "deals": "leads", "deal": "leads",
+    "contact": "contacts", "company": "companies", "task": "tasks", "user": "users", "fields": "leads/custom_fields",
+    "custom_fields": "leads/custom_fields", "tags": "leads/tags", "notes": "leads/notes",
+}
+_KNOWN = ("/api/v4/account, /leads, /leads/{id}, /leads/pipelines, /leads/loss_reasons, /leads/unsorted, "
+          "/leads/custom_fields, /leads/tags, /leads/notes, /contacts, /companies, /tasks, /users, /roles, "
+          "/events, /webhooks, /sources, /customers, /catalogs, /calls")
+
+
 def _check_path(path: str) -> str:
-    if "://" in path or ".." in path or not path.strip():
+    path = (path or "").strip().split("?")[0]
+    if "://" in path or ".." in path or not path:
         raise AmoError(400, "path должен быть относительным путём API, например /api/v4/leads или /leads")
     path = "/" + path.lstrip("/")
     if not path.startswith("/api/"):
         path = "/api/v4" + path
     if not path.startswith(("/api/v4/", "/api/v2/")):
         raise AmoError(400, "Разрешены только пути /api/v4/… (и /api/v2/…)")
-    return path
+    tail = path[len("/api/v4/"):].strip("/") if path.startswith("/api/v4/") else None
+    if tail in _PATH_FIX:
+        path = "/api/v4/" + _PATH_FIX[tail]
+    return path.rstrip("/")
 
 
 async def _raw(method: str, path: str, params: Optional[dict[str, Any]], body: Any) -> str:
-    data = await amo.request(method.upper(), _check_path(path), params=params, json=body)
-    return out({"ok": True, "status": "no content" if data is None else "ok", "data": data})
+    p = _check_path(path)
+    try:
+        data = await amo.request(method.upper(), p, params=params, json=body)
+    except AmoError as e:
+        if e.status == 404:
+            raise AmoError(404, f"{e} Путь {p} в amoCRM не существует. Частые пути: {_KNOWN}. "
+                                "Для воронок и этапов удобнее инструмент list_pipelines.")
+        raise
+    res = {"ok": True, "status": "no content" if data is None else "ok", "data": data}
+    if p != "/" + path.strip().lstrip("/") and not path.strip().startswith("/api/"):
+        res["path"] = p
+    return out(res)
 
 
 if not cfg.allow_raw_write:
